@@ -166,6 +166,7 @@ __device__ __forceinline__ uint32_t f16x2_from_e4m3x2(uint16_t v) {
 }
 
 __device__ __forceinline__ void f16x2_from_e2m1x4(uint32_t w, uint32_t (&h)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "mov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -176,6 +177,20 @@ __device__ __forceinline__ void f16x2_from_e2m1x4(uint32_t w, uint32_t (&h)[4]) 
         "}"
         : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
         : "r"(w));
+#else
+    // Bit-exact E2M1 -> FP16x2 via PRMT on the 8 high bytes {0x00,0x38,0x3C,0x3E, 0x40,0x42,0x44,0x46}.
+    // Every E2M1 value has low byte 0x00 in FP16; bit 3 of each nibble is the FP16 sign bit.
+    constexpr uint32_t kLo = 0x3E3C3800u;
+    constexpr uint32_t kHi = 0x46444240u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t b = (w >> (8 * i)) & 0xffu;
+        const uint32_t sel = ((b & 0x7u) << 4) | ((b & 0x70u) << 8);
+        const uint32_t mag = __byte_perm(kLo, kHi, sel);
+        const uint32_t sgn = ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+        h[i] = mag | sgn;
+    }
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
@@ -266,8 +281,16 @@ __device__ __forceinline__ void load_x(Frag<FMT>& f, const __nv_bfloat16* xrow, 
 }
 
 // Programmatic dependent launch (no-ops when the kernel is launched without the PDL attribute).
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
-__device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
 
 template <int FMT>
 __device__ __forceinline__ void mma_frag(const Frag<FMT>& f, float (&d)[4]) {
@@ -495,11 +518,15 @@ void launch(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cudaStr
     cfg.gridDim = grid;
     cfg.blockDim = dim3(threads);
     cfg.stream = stream;
+#if INGINE_HAS_SM90
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attr;
     cfg.numAttrs = pdl ? 1 : 0;
+#else
+    (void)pdl;
+#endif
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<Params>(args)...));
 }
 

@@ -1,15 +1,20 @@
 # Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
 cmake_minimum_required(VERSION 3.28)
 
-# ingine is compiled only for sm_120a (RTX 5090 class). Set and validate the architecture before
-# CUDA compiler detection.
+# Squidling supports sm_89 (RTX 4090 / Ada) and sm_120a (RTX 5090 / Blackwell). Set and validate
+# the architecture before CUDA compiler detection.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 120a CACHE STRING "CUDA architectures to build")
+  set(CMAKE_CUDA_ARCHITECTURES 89 CACHE STRING "CUDA architectures to build")
 endif()
-if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
+if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "89" AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
   message(FATAL_ERROR
-    "ingine supports only CMAKE_CUDA_ARCHITECTURES=120a; got "
+    "Squidling supports CMAKE_CUDA_ARCHITECTURES=89 or 120a; got "
     "'${CMAKE_CUDA_ARCHITECTURES}'")
+endif()
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
+  add_compile_definitions(INGINE_HAS_SM90=1 INGINE_HAS_SM120=1)
+else()
+  add_compile_definitions(INGINE_HAS_SM90=0 INGINE_HAS_SM120=0)
 endif()
 
 # Prefer the installer's private toolkit, then /opt/cuda, when nvcc is not chosen explicitly.

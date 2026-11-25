@@ -15,6 +15,7 @@ namespace ingine::kernels::dense {
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // address `a` (this CTA's shared memory) in CTA `rank` of the cluster
 __device__ __forceinline__ uint32_t remote(uint32_t a, int rank) {
   uint32_t o;
@@ -45,6 +46,29 @@ __device__ __forceinline__ void mb_wait(uint32_t mb) {
   asm volatile(
       "{\n .reg .pred p;\n W: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], 0;\n @!p bra W;\n}" ::"r"(mb)
       : "memory");
+}
+#endif
+
+// Monotonic inter-CTA arrival/wait in L2 (sm_89 replacement for cluster barriers + DSMEM).
+// `counter` starts at 0 and stays a multiple of `count` after every launch; never needs resetting.
+__device__ __forceinline__ uint32_t cta_arrive(unsigned int* counter, uint32_t count) {
+  __syncthreads();
+  uint32_t target = 0;
+  if (threadIdx.x == 0) {
+    unsigned int old;
+    asm volatile("atom.release.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(counter) : "memory");
+    target = (old / count + 1u) * count;
+  }
+  return target;
+}
+__device__ __forceinline__ void cta_wait(unsigned int* counter, uint32_t target) {
+  if (threadIdx.x == 0) {
+    unsigned int cur;
+    do {
+      asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(counter) : "memory");
+    } while (static_cast<int>(cur - target) < 0);
+  }
+  __syncthreads();
 }
 
 }  // namespace ingine::kernels::dense

@@ -499,9 +499,11 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         if (c0 < old_end) load_rp(A, c0);
         if (c0 + STEP < old_end) load_rp(B, c0 + STEP);
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     // a loop ptxas cannot see through: it would sink the loads above below a plain wait
 #pragma unroll 1
     for (int i = 0; i <= p.zero; ++i) asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
     for (int i = tid; i < M * GQA * D / 4; i += NT)       // q rows of heads 3g..3g+2 are contiguous
         cp16(sm + L::Q + 4 * i, p.proj + size_t(i / (GQA * D / 4)) * R + g * GQA * D + 4 * (i % (GQA * D / 4)));
     for (int i = tid; i < M * GQA * DREL / 4; i += NT)
@@ -541,8 +543,10 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             if (rank * KT < L_old) issue(0, rank * KT);  // in flight during q / rel and the owner's work
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     // dependents (proj_conv) may launch now: their weight stream queues behind this block's K/V requests
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 
     // ---- q and rel post-processing, once per block. q: one warp per row (lane = 4 dims); rel: one
     // half-warp per row. Fixed trip counts and clamped rows (no branches), so the reductions of a warp's
@@ -1102,7 +1106,22 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
     }
     // every partial of the head is written, and every block of the head is done reading the ring
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+#else
+    __syncthreads();
+    if (tid == 0) {
+        unsigned int* const bar = reinterpret_cast<unsigned int*>(p.counter) + 1 + g;
+        unsigned int old;
+        asm volatile("atom.release.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(bar) : "memory");
+        const unsigned int target = (old / CS + 1u) * CS;
+        unsigned int cur;
+        do {
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(bar) : "memory");
+        } while (static_cast<int>(cur - target) < 0);
+    }
+    __syncthreads();
+#endif
     if (!FULL && M > 1 && owner && tid == NT - 1) {  // kpos is read by every head: the last head writes it
         __threadfence();
         if (atomicAdd(p.counter, 1) == HKV - 1) {
@@ -1179,7 +1198,9 @@ template <int M, bool FULL, bool F8>
 Kernel kernel_of() {
     static const Kernel k = [] {
         const KernelFn f = attn_decode_kernel<M, FULL, F8>;
+#if INGINE_HAS_SM90
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+#endif
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, F8>::BYTES)));
         return Kernel{f, M, Smem<M, F8>::BYTES};
     }();
@@ -1208,12 +1229,16 @@ cudaLaunchConfig_t launch_config(const Kernel& k, cudaStream_t stream, cudaLaunc
     cfg.blockDim = dim3(NT);
     cfg.dynamicSmemBytes = k.smem;
     cfg.stream = stream;
+#if INGINE_HAS_SM90
     attrs[0].id = cudaLaunchAttributeClusterDimension;
     attrs[0].val.clusterDim.x = CS, attrs[0].val.clusterDim.y = 1, attrs[0].val.clusterDim.z = 1;
     attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attrs[1].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attrs;
     cfg.numAttrs = 2;
+#else
+    (void)attrs;
+#endif
     return cfg;
 }
 
@@ -1228,12 +1253,20 @@ int max_active_clusters(int M, int window) {
     require(M >= 1 && M <= MAXM, "M must be in 1..8");
     // the FP8 variants have the same launch shape, shared memory and register cap (launch bounds)
     const Kernel k = window == 0 ? select<true>(M) : select<false>(M);
+#if INGINE_HAS_SM90
     cudaLaunchAttribute attrs[2];
     cudaLaunchConfig_t cfg = launch_config(k, nullptr, attrs);
     cfg.numAttrs = 1;  // occupancy: the cluster shape only
     int n = 0;
     CUDA_CHECK(cudaOccupancyMaxActiveClusters(&n, k.fn, &cfg));
     return n;
+#else
+    int dev = 0, sms = 0, bpsm = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k.fn, NT, k.smem));
+    return (bpsm * sms) / CS;
+#endif
 }
 
 void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
