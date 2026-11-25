@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -42,6 +43,7 @@
 
 namespace fs = std::filesystem;
 using ingine::DeviceBuffer;
+using ingine::Tensor;
 using namespace ingine::model;
 
 namespace {
@@ -59,6 +61,8 @@ struct Args {
   std::string filter;
   bool generate = false;
   bool spec = false;  // --generate / --path with DSpark speculative decoding
+  bool kv_tq4 = false;           // --kv-tq4: evaluate TurboQuant-4 full-attention KV against goldens
+  bool probe_loop_delta = false; // --probe-loop-delta: measure cross-pass KV correlation on looped layers 11 & 17
   int path_tokens = 0;        // --path N
   double tie_margin = 0.5;    // --tie-margin X
   double max_gap_rate = -1;   // --max-gap-rate R: tokens per 10,000 above the margin (off: per-case maximum)
@@ -128,7 +132,76 @@ struct Totals {
   }
 };
 
-void run_pieces(const RuntimeOptions& opt, const std::vector<nlohmann::json>& cases, Totals& tot) {
+void probe_loop_delta_kv(const State& st, int n_tokens, cudaStream_t stream) {
+  if (st.kv_fp8 || st.kv_tq4) {
+    std::printf("probe-loop-delta requires BF16 full KV cache\n");
+    return;
+  }
+  const std::size_t visit_elems = std::size_t(n_tokens) * KV_DIM;
+  auto fetch_visit = [&](const Tensor& full_t, int fi) {
+    std::vector<std::uint16_t> raw(visit_elems);
+    const char* src = static_cast<const char*>(full_t.data) + std::size_t(fi) * st.max_ctx * KV_DIM * 2;
+    CUDA_CHECK(cudaMemcpyAsync(raw.data(), src, visit_elems * 2, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<float> out(visit_elems);
+    for (std::size_t i = 0; i < visit_elems; ++i) {
+      const std::uint32_t bits = std::uint32_t(raw[i]) << 16;
+      std::memcpy(&out[i], &bits, 4);
+    }
+    return out;
+  };
+  auto analyze_pair = [&](const char* label, const std::vector<float>& a, const std::vector<float>& b) {
+    double sum_cos = 0, sum_alpha = 0, sum_res_ratio = 0, sum_raw_res_ratio = 0;
+    int count = 0;
+    for (int t = 0; t < n_tokens; ++t) {
+      for (int g = 0; g < KV_HEADS; ++g) {
+        const float* pa = &a[(std::size_t(t) * KV_HEADS + g) * HEAD_DIM];
+        const float* pb = &b[(std::size_t(t) * KV_HEADS + g) * HEAD_DIM];
+        double dot = 0, na = 0, nb = 0, raw_diff = 0;
+        for (int d = 0; d < HEAD_DIM; ++d) {
+          dot += double(pa[d]) * pb[d];
+          na += double(pa[d]) * pa[d];
+          nb += double(pb[d]) * pb[d];
+          const double df = double(pb[d]) - double(pa[d]);
+          raw_diff += df * df;
+        }
+        if (na < 1e-12 || nb < 1e-12) continue;
+        const double cos = dot / std::sqrt(na * nb);
+        const double alpha = dot / na;
+        const double res = std::max(0.0, nb - alpha * dot);
+        sum_cos += cos;
+        sum_alpha += alpha;
+        sum_res_ratio += res / nb;
+        sum_raw_res_ratio += raw_diff / nb;
+        ++count;
+      }
+    }
+    const double res_r = sum_res_ratio / std::max(1, count);
+    const double gain_db = res_r > 0 ? -10.0 * std::log10(res_r) : 0.0;
+    std::printf("  %-22s | mean_cos=%+.4f | mean_alpha=%+.3f | raw_diff_var=%.4f | opt_res_var=%.4f (gain %+.2f dB)\n",
+                label, sum_cos / std::max(1, count), sum_alpha / std::max(1, count),
+                sum_raw_res_ratio / std::max(1, count), res_r, gain_db);
+  };
+  std::printf("\n=== LoopDelta Cross-Pass KV Correlation Probe (%d tokens, BF16) ===\n", n_tokens);
+  const struct { const char* name; int p0, p1, p2; } layers[2] = {
+      {"Layer 11", 1, 3, 5},
+      {"Layer 17", 2, 4, 6},
+  };
+  for (int kv = 0; kv < 2; ++kv) {
+    const Tensor& T = kv == 0 ? st.k_full : st.v_full;
+    const char* kvn = kv == 0 ? "K" : "V";
+    for (const auto& L : layers) {
+      auto v0 = fetch_visit(T, L.p0), v1 = fetch_visit(T, L.p1), v2 = fetch_visit(T, L.p2);
+      char buf[64];
+      std::snprintf(buf, sizeof buf, "%s %s p0->p1", L.name, kvn); analyze_pair(buf, v0, v1);
+      std::snprintf(buf, sizeof buf, "%s %s p1->p2", L.name, kvn); analyze_pair(buf, v1, v2);
+      std::snprintf(buf, sizeof buf, "%s %s p0->p2", L.name, kvn); analyze_pair(buf, v0, v2);
+    }
+  }
+}
+
+void run_pieces(const RuntimeOptions& opt, const std::vector<nlohmann::json>& cases, Totals& tot,
+                bool probe_loop_delta = false) {
   Runtime rt(opt);
   Prefiller prefiller(rt.weights(), rt.ablation(), opt.prefill_chunk, rt.stream());
   DeviceBuffer tokens(std::size_t(opt.prefill_chunk) * 4), logits(std::size_t(UNPADDED_VOCAB) * 4);
@@ -152,6 +225,10 @@ void run_pieces(const RuntimeOptions& opt, const std::vector<nlohmann::json>& ca
     tot.add(pre);
     std::printf("%-22s prefill (%5zu tokens): KL %.3e  top1 %s  max|dlogit| %.4f\n", name.c_str(), ids.size(), pre.kl,
                 pre.top1 ? "ok" : "MISS", pre.max_diff);
+    if (probe_loop_delta && ids.size() >= 1000) {
+      probe_loop_delta_kv(rt.state(), int(ids.size()), rt.stream());
+      probe_loop_delta = false;
+    }
     double sum_kl = 0, max_kl = 0, max_diff = 0;
     int agree = 0, steps = 0;
     for (const auto& step : c.at("decode")) {
@@ -291,6 +368,8 @@ int main(int argc, char** argv) {
     else if (k == "--cases") a.filter = val();
     else if (k == "--generate") a.generate = true;
     else if (k == "--spec") a.spec = true;
+    else if (k == "--kv-tq4") a.kv_tq4 = true;
+    else if (k == "--probe-loop-delta") a.probe_loop_delta = true;
     else if (k == "--path") a.path_tokens = std::stoi(val());
     else if (k == "--tie-margin") a.tie_margin = std::stod(val());
     else if (k == "--max-gap-rate") a.max_gap_rate = std::stod(val());
@@ -331,16 +410,17 @@ int main(int argc, char** argv) {
       RuntimeOptions opt;
       opt.model_dir = a.model_dir;
       opt.ablation = key.first ? a.ablation : fs::path();
-      opt.kv_fp8 = key.second;
+      opt.kv_fp8 = !a.kv_tq4 && key.second;
+      opt.kv_tq4 = a.kv_tq4;
       opt.dense_fp8 = manifest.value("dense_fp8", true);
       opt.max_ctx = manifest.value("max_ctx", 8192);
       opt.prefill_chunk = manifest.value("prefill_chunk", 2048);
       opt.spec = a.generate && a.spec;
       std::printf("== %s model, %s full-attention KV\n", key.first ? "abliterated" : "original",
-                  key.second ? "FP8" : "BF16");
+                  a.kv_tq4 ? "TQ4" : (key.second ? "FP8" : "BF16"));
       if (a.path_tokens > 0) run_path(opt, cases, a, tot, gaps);
       else if (a.generate) run_generate(opt, cases, tot);
-      else run_pieces(opt, cases, tot);
+      else run_pieces(opt, cases, tot, a.probe_loop_delta);
     }
     const double top1 = tot.stages ? double(tot.top1) / tot.stages : 0.0;
     const double mean_kl = tot.stages ? tot.sum_kl / tot.stages : 0.0;
