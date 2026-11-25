@@ -254,12 +254,15 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     at.q = q_, at.T = T, at.pos0 = pos0, at.rel = rel_, at.proj = proj_, at.ld = R, at.out = attn_out_;
     if (layer.full) {
       const int fi = FULL_INDEX[v];
-      const std::size_t es = st.kv_fp8 ? 1 : 2, off = std::size_t(pos0) * KV_DIM * es;
+      const std::size_t row_bytes = st.kv_tq4 ? TQ4_ROW_BYTES : std::size_t(KV_DIM) * (st.kv_fp8 ? 1 : 2);
+      const std::size_t off = std::size_t(pos0) * row_bytes;
       void* kc = st.k_full_at(fi).data;
       void* vc = st.v_full_at(fi).data;
-      ap.k_out = static_cast<char*>(kc) + off, ap.v_out = static_cast<char*>(vc) + off, ap.out_fp8 = st.kv_fp8;
+      ap.k_out = static_cast<char*>(kc) + off, ap.v_out = static_cast<char*>(vc) + off;
+      ap.out_fp8 = st.kv_fp8, ap.out_tq4 = st.kv_tq4;
       pk::attn_prep(ap, s);
-      at.k = kc, at.v = vc, at.kv_fp8 = st.kv_fp8, at.kpos = nullptr, at.bounds = nullptr, at.L = pos0 + T;
+      at.k = kc, at.v = vc, at.kv_fp8 = st.kv_fp8, at.kv_tq4 = st.kv_tq4;
+      at.kpos = nullptr, at.bounds = nullptr, at.L = pos0 + T;
       at.window = 0;
     } else {
       const int ri = RING_INDEX[v];
@@ -269,11 +272,11 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       // keys = cat(ring, chunk) as model.prefill reads them, before the ring takes the chunk's last rows
       pk::ring_gather(k_ring, v_ring, ring_pos, pos0, T, krows_, vrows_, kpos_, kpos_rows_, s);
       ap.k_out = krows_ + std::size_t(WINDOW) * KV_DIM, ap.v_out = vrows_ + std::size_t(WINDOW) * KV_DIM;
-      ap.out_fp8 = false;
+      ap.out_fp8 = false, ap.out_tq4 = false;
       pk::attn_prep(ap, s);
       pk::ring_update(krows_, vrows_, pos0, T, k_ring, v_ring, ring_pos, s);
       pk::key_tile_bounds(kpos_, WINDOW + T, bounds_, s);
-      at.k = krows_, at.v = vrows_, at.kv_fp8 = false, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
+      at.k = krows_, at.v = vrows_, at.kv_fp8 = false, at.kv_tq4 = false, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
       at.window = WINDOW;
     }
     pk::conv_state_update(st.conv_k_at(v), proj_ + SEG_BEGIN[SEG_K], R, T, KV_DIM, s);

@@ -17,6 +17,7 @@
 // position j: the full-attention cache prefix) or explicit (kpos, the sliding ring + chunk rows) with per-tile
 // position bounds deciding which tiles are skipped, need no mask, or need the bias. CTAs run heaviest row tiles
 // (latest tokens) first.
+#include "kernels/common/tq4.cuh"
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
 
@@ -47,17 +48,37 @@ struct Smem {
   int nlist;
 };
 
-template <bool FP8>
+// KV_FMT: 0 = BF16, 1 = FP8 E4M3, 2 = TQ4 (TurboQuant 4-bit in signed-FWHT space)
+template <int KV_FMT>
 struct KvRegs {
-  static constexpr int N = FP8 ? 2 : 4;  // 16-byte loads per thread per matrix
+  static constexpr int N = KV_FMT == 2 ? 1 : (KV_FMT == 1 ? 2 : 4);  // 16-byte loads per thread per matrix
   uint4 k[N], v[N];
+  float sk, sv;  // TQ4 per-head FP16 scales
   int kp;
 };
 
-template <bool FP8, bool EXPLICIT>
-__device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, KvRegs<FP8>& r) {
+template <int KV_FMT, bool EXPLICIT>
+__device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, KvRegs<KV_FMT>& r) {
   const int tid = threadIdx.x;
-  if constexpr (FP8) {
+  if constexpr (KV_FMT == 2) {
+    // 64 keys x 4 (16-byte code chunks per head) = 256 threads: exactly 1 uint4 load per thread!
+    const uint8_t* K = static_cast<const uint8_t*>(p.k);
+    const uint8_t* V = static_cast<const uint8_t*>(p.v);
+    const int row = tid >> 2, c = tid & 3;
+    const int j = j0 + row;
+    if (j < p.L) {
+      const size_t base = size_t(j) * tq4::kRowBytes;
+      const size_t coff = base + size_t(g) * tq4::kHeadCodeBytes + size_t(c) * 16;
+      const size_t soff = base + tq4::kScaleOffset + size_t(g) * 2;
+      r.k[0] = __ldg(reinterpret_cast<const uint4*>(K + coff));
+      r.v[0] = __ldg(reinterpret_cast<const uint4*>(V + coff));
+      r.sk = __half2float(__ldg(reinterpret_cast<const __half*>(K + soff)));
+      r.sv = __half2float(__ldg(reinterpret_cast<const __half*>(V + soff)));
+    } else {
+      r.k[0] = r.v[0] = make_uint4(0, 0, 0, 0);
+      r.sk = r.sv = 0.f;
+    }
+  } else if constexpr (KV_FMT == 1) {
     const uint8_t* K = static_cast<const uint8_t*>(p.k);
     const uint8_t* V = static_cast<const uint8_t*>(p.v);
 #pragma unroll
@@ -100,10 +121,20 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint16_t u) {
   return pack_bf16x2(f.x, f.y);
 }
 
-template <bool FP8, bool EXPLICIT>
-__device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& r) {
+template <int KV_FMT, bool EXPLICIT>
+__device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<KV_FMT>& r) {
   const int tid = threadIdx.x;
-  if constexpr (FP8) {
+  if constexpr (KV_FMT == 2) {
+    const float lut = tq4::load_lut(tid & 31);
+    const int row = tid >> 2, c = tid & 3;
+    const uint32_t kw[4] = {r.k[0].x, r.k[0].y, r.k[0].z, r.k[0].w};
+    const uint32_t vw[4] = {r.v[0].x, r.v[0].y, r.v[0].z, r.v[0].w};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      *reinterpret_cast<uint4*>(&s.k[buf][swz<DCH>(row, 4 * c + q)]) = tq4::unpack8_bf16(kw[q], lut, r.sk);
+      *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, 4 * c + q)]) = tq4::unpack8_half(vw[q], lut, r.sv);
+    }
+  } else if constexpr (KV_FMT == 1) {
 #pragma unroll
     for (int i = 0; i < r.N; ++i) {
       const int id = tid + i * NT, row = id >> 3, c = id & 7;
@@ -141,7 +172,7 @@ __device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& 
   }
 }
 
-template <bool FP8, bool EXPLICIT>
+template <int KV_FMT, bool EXPLICIT>
 __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   Smem& s = *reinterpret_cast<Smem*>(smem_raw);
@@ -200,6 +231,21 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   __syncthreads();
   if constexpr (EXPLICIT) ntiles = s.nlist;
 
+  if constexpr (KV_FMT == 2) {
+    // Rotate Q rows in-place into signed-FWHT space (Q' = H D Q) once before the key loop.
+    uint16_t* stage = &s.k[0][0];
+#pragma unroll
+    for (int rr = 0; rr < 16; ++rr) {
+      const int r = warp * 16 + rr;
+      uint16_t* qp = stage + swz<DCH>(r, lane >> 1) + (lane & 1) * 4;
+      const uint2 u = *reinterpret_cast<const uint2*>(qp);
+      float v[4] = {bf_lo(u.x), bf_hi(u.x), bf_lo(u.y), bf_hi(u.y)};
+      tq4::fwht128_warp32_fwd(v, lane);
+      *reinterpret_cast<uint2*>(qp) = make_uint2(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]));
+    }
+    __syncwarp();
+  }
+
   unsigned qf[DCH / 2][4];
 #pragma unroll
   for (int kk = 0; kk < DCH / 2; ++kk)
@@ -214,17 +260,17 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   for (int i = 0; i < D / 8; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
 
-  KvRegs<FP8> regs;
+  KvRegs<KV_FMT> regs;
   if (ntiles > 0) {
-    load_tile<FP8, EXPLICIT>(p, g, tile_at(0) * BK, regs);
-    store_tile<FP8, EXPLICIT>(s, 0, regs);
+    load_tile<KV_FMT, EXPLICIT>(p, g, tile_at(0) * BK, regs);
+    store_tile<KV_FMT, EXPLICIT>(s, 0, regs);
   }
   __syncthreads();
 
 #pragma unroll 1
   for (int i = 0; i < ntiles; ++i) {
     const int kt = tile_at(i), buf = i & 1;
-    if (i + 1 < ntiles) load_tile<FP8, EXPLICIT>(p, g, tile_at(i + 1) * BK, regs);
+    if (i + 1 < ntiles) load_tile<KV_FMT, EXPLICIT>(p, g, tile_at(i + 1) * BK, regs);
 
     // tile class (uniform over the CTA)
     int kmin, kmax;
@@ -263,7 +309,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     }
     // stage the next tile now (its buffer was last read before the previous barrier): the conversion and the
     // shared stores overlap the Q.K^T MMAs in flight instead of trailing the P.V MMAs
-    if (i + 1 < ntiles) store_tile<FP8, EXPLICIT>(s, buf ^ 1, regs);
+    if (i + 1 < ntiles) store_tile<KV_FMT, EXPLICIT>(s, buf ^ 1, regs);
 
     // ---- scores (log2 units), bias, mask
     float rmax[2] = {m[0], m[1]};
@@ -339,38 +385,87 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
 
   // ---- epilogue
   const uint16_t* proj = reinterpret_cast<const uint16_t*>(p.proj);
+  if constexpr (KV_FMT == 2) {
+    // Inverse-rotate each row O = D H O' via warp-private [8][128] float buffer in dead s.k memory.
+    float* const os = reinterpret_cast<float*>(&s.k[0][0]) + size_t(warp) * 8 * D;
 #pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    float lr = l[r];
-    lr += __shfl_xor_sync(0xffffffffu, lr, 1);
-    lr += __shfl_xor_sync(0xffffffffu, lr, 2);
-    const int R = R0 + warp * 16 + (lane >> 2) + r * 8;
-    if (R >= rows) continue;
-    const int t = R / GQA, h = g * GQA + R % GQA;
-    const uint16_t* prow = proj + size_t(t) * p.ld;
-    const float lse = (m[r] + log2f(lr)) * kLn2;
-    const float factor = 1.f / (1.f + expf(-(lse - bf2f(prow[SINK_COL + h]))));
-    uint16_t* out = reinterpret_cast<uint16_t*>(p.out) + (size_t(t) * kHeads + h) * D;
+    for (int r = 0; r < 2; ++r) {
+      float lr = l[r];
+      lr += __shfl_xor_sync(0xffffffffu, lr, 1);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 2);
+      const int row_local = lane >> 2;
+      const int R_my = R0 + warp * 16 + r * 8 + row_local;
+      float my_fac = 0.f;
+      if (R_my < rows) {
+        const int t = R_my / GQA, h = g * GQA + R_my % GQA;
+        const uint16_t* prow = proj + size_t(t) * p.ld;
+        const float lse = (m[r] + log2f(lr)) * kLn2;
+        my_fac = 1.f / (1.f + expf(-(lse - bf2f(prow[SINK_COL + h]))));
+        const float inv_lr = kPUnscale / lr;
 #pragma unroll
-    for (int dt = 0; dt < D / 8; ++dt) {
-      const int col = dt * 8 + (lane & 3) * 2;
-      const uint32_t gw = *reinterpret_cast<const uint32_t*>(prow + GATE_COL + h * D + col);
-      const float g0 = bf_lo(gw), g1 = bf_hi(gw);
-      const float a0 = round_bf16(o[dt][2 * r] * kPUnscale / lr * factor);
-      const float a1 = round_bf16(o[dt][2 * r + 1] * kPUnscale / lr * factor);
-      const float s0 = 1.f / (1.f + expf(-g0)), s1 = 1.f / (1.f + expf(-g1));
-      *reinterpret_cast<uint32_t*>(out + col) = pack_bf16x2(a0 * s0, a1 * s1);
+        for (int dt = 0; dt < D / 8; ++dt) {
+          const int col = dt * 8 + (lane & 3) * 2;
+          os[row_local * D + col] = o[dt][2 * r] * inv_lr;
+          os[row_local * D + col + 1] = o[dt][2 * r + 1] * inv_lr;
+        }
+      }
+      __syncwarp();
+#pragma unroll
+      for (int rr = 0; rr < 8; ++rr) {
+        const int R = R0 + warp * 16 + r * 8 + rr;
+        const float factor = __shfl_sync(0xffffffffu, my_fac, rr * 4);
+        if (R >= rows) continue;
+        float v[4];
+        const float4 f4 = *reinterpret_cast<const float4*>(&os[rr * D + lane * 4]);
+        v[0] = f4.x; v[1] = f4.y; v[2] = f4.z; v[3] = f4.w;
+        tq4::fwht128_warp32_inv(v, lane);
+        const int t = R / GQA, h = g * GQA + R % GQA;
+        const uint16_t* prow = proj + size_t(t) * p.ld;
+        const uint2 gw = *reinterpret_cast<const uint2*>(prow + GATE_COL + h * D + lane * 4);
+        const float g0 = bf_lo(gw.x), g1 = bf_hi(gw.x), g2 = bf_lo(gw.y), g3 = bf_hi(gw.y);
+        const float a0 = round_bf16(v[0] * factor) * (1.f / (1.f + expf(-g0)));
+        const float a1 = round_bf16(v[1] * factor) * (1.f / (1.f + expf(-g1)));
+        const float a2 = round_bf16(v[2] * factor) * (1.f / (1.f + expf(-g2)));
+        const float a3 = round_bf16(v[3] * factor) * (1.f / (1.f + expf(-g3)));
+        uint16_t* out = reinterpret_cast<uint16_t*>(p.out) + (size_t(t) * kHeads + h) * D + lane * 4;
+        *reinterpret_cast<uint2*>(out) = make_uint2(pack_bf16x2(a0, a1), pack_bf16x2(a2, a3));
+      }
+      __syncwarp();
+    }
+  } else {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      float lr = l[r];
+      lr += __shfl_xor_sync(0xffffffffu, lr, 1);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 2);
+      const int R = R0 + warp * 16 + (lane >> 2) + r * 8;
+      if (R >= rows) continue;
+      const int t = R / GQA, h = g * GQA + R % GQA;
+      const uint16_t* prow = proj + size_t(t) * p.ld;
+      const float lse = (m[r] + log2f(lr)) * kLn2;
+      const float factor = 1.f / (1.f + expf(-(lse - bf2f(prow[SINK_COL + h]))));
+      uint16_t* out = reinterpret_cast<uint16_t*>(p.out) + (size_t(t) * kHeads + h) * D;
+#pragma unroll
+      for (int dt = 0; dt < D / 8; ++dt) {
+        const int col = dt * 8 + (lane & 3) * 2;
+        const uint32_t gw = *reinterpret_cast<const uint32_t*>(prow + GATE_COL + h * D + col);
+        const float g0 = bf_lo(gw), g1 = bf_hi(gw);
+        const float a0 = round_bf16(o[dt][2 * r] * kPUnscale / lr * factor);
+        const float a1 = round_bf16(o[dt][2 * r + 1] * kPUnscale / lr * factor);
+        const float s0 = 1.f / (1.f + expf(-g0)), s1 = 1.f / (1.f + expf(-g1));
+        *reinterpret_cast<uint32_t*>(out + col) = pack_bf16x2(a0 * s0, a1 * s1);
+      }
     }
   }
 }
 
-template <bool FP8, bool EXPLICIT>
+template <int KV_FMT, bool EXPLICIT>
 void launch(const AttnParams& p, cudaStream_t stream) {
   static const cudaError_t attr =
-      cudaFuncSetAttribute(attn_kernel<FP8, EXPLICIT>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem)));
+      cudaFuncSetAttribute(attn_kernel<KV_FMT, EXPLICIT>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem)));
   if (attr != cudaSuccess) throw std::runtime_error("prefill attention: shared memory attribute failed");
   const dim3 grid((GQA * p.T + BR - 1) / BR, kKvHeads);
-  attn_kernel<FP8, EXPLICIT><<<grid, NT, sizeof(Smem), stream>>>(p);
+  attn_kernel<KV_FMT, EXPLICIT><<<grid, NT, sizeof(Smem), stream>>>(p);
 }
 
 // ---- sliding-visit key rows
@@ -428,12 +523,15 @@ void attention(const AttnParams& p, cudaStream_t stream) {
   const bool expl = p.kpos != nullptr;
   if (expl && (!p.bounds || (p.L + BK - 1) / BK > kAttnMaxTiles))
     throw std::invalid_argument("prefill attention: explicit keys need bounds and at most 64 tiles");
-  if (p.kv_fp8) {
-    if (expl) launch<true, true>(p, stream);
-    else launch<true, false>(p, stream);
+  if (p.kv_tq4) {
+    if (expl) launch<2, true>(p, stream);
+    else launch<2, false>(p, stream);
+  } else if (p.kv_fp8) {
+    if (expl) launch<1, true>(p, stream);
+    else launch<1, false>(p, stream);
   } else {
-    if (expl) launch<false, true>(p, stream);
-    else launch<false, false>(p, stream);
+    if (expl) launch<0, true>(p, stream);
+    else launch<0, false>(p, stream);
   }
 }
 

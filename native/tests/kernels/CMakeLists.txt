@@ -6,3 +6,5 @@ ingine_add_test(NAME kernels_head SOURCES test_head.cpp LIBS ingine_kernels_head
 # every output bit of the M-wide weight-streaming and sliding-attention kernels (~1 GB of GPU memory)
 ingine_add_test(NAME kernels_bitlock SOURCES test_bitlock.cpp
   LIBS ingine_kernels_dense ingine_kernels_moe ingine_kernels_attn GPU TIMEOUT 600)
+ingine_add_test(NAME kernels_tq4 SOURCES test_tq4.cpp
+  LIBS ingine_kernels_attn ingine_kernels_prefill GPU ORACLE TIMEOUT 600)

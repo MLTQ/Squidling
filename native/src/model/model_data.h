@@ -35,6 +35,7 @@ inline constexpr float GATE_SOFTCAP = 4.0f, UP_SOFTCAP = 25.0f, LOGIT_SOFTCAP = 
 inline constexpr float ROUTE_SCALE = 8.0f;
 inline constexpr float FP8_MAX = 448.0f;  // largest finite float8_e4m3fn (model.FP8_MAX)
 inline constexpr int KV_DIM = KV_HEADS * HEAD_DIM;  // 1024
+inline constexpr std::size_t TQ4_ROW_BYTES = std::size_t(KV_HEADS) * (HEAD_DIM / 2) + std::size_t(KV_HEADS) * 2;  // 528
 
 inline constexpr bool is_full_layer(int l) { return l == 5 || l == 11 || l == 17 || l == 23; }
 inline constexpr bool is_loop_layer(int l) { return LOOP_START <= l && l < LOOP_END; }
@@ -227,9 +228,10 @@ struct Ablation {
 struct State {
   int max_ctx = 0;
   bool kv_fp8 = false;
+  bool kv_tq4 = false;
   Tensor k_ring, v_ring;      // bf16 [40, 1024, 8, 128] (sliding visits, RING_INDEX)
   Tensor ring_pos;            // int64 [40, 1024], absolute position per slot, -1 = empty
-  Tensor k_full, v_full;      // bf16 or fp8 e4m3 [8, max_ctx, 8, 128] (full visits, FULL_INDEX)
+  Tensor k_full, v_full;      // bf16, fp8 e4m3, or TQ4 (u8 [8, max_ctx, 528]) (full visits, FULL_INDEX)
   Tensor conv_k, conv_v;      // fp32 [48, 3, 1024] previous 3 key/value conv inputs (oldest first)
   Tensor conv_attn, conv_mlp; // fp32 [48, 3, H]
   int length = 0;             // tokens in the context (host copy; decode steps do not advance it)

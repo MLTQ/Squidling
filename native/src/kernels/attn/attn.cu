@@ -79,6 +79,7 @@
 #include "kernels/attn/attn.h"
 
 #include "kernels/common/l2.cuh"
+#include "kernels/common/tq4.cuh"
 
 #include "core/device.h"
 
@@ -117,9 +118,11 @@ constexpr size_t ws_bytes(int M) { return WS_PART + size_t(HKV) * CS * GQA * M *
 
 constexpr int NT = 256;  // threads per block (8 warps) for every M
 
-// dynamic shared memory layout (floats), per M
-template <int M, bool F8 = false>
+// dynamic shared memory layout (floats), per M and cache format (FMT: 0=BF16, 1=FP8, 2=TQ4)
+template <int M, int FMT = 0>
 struct Smem {
+    static constexpr bool F8 = FMT == 1;
+    static constexpr bool TQ4 = FMT == 2;
     static constexpr int ROWS = GQA * M;
     // staged inputs (dead once the main loop starts)
     static constexpr int Q = 0;                          // proj q rows [M][3][D]
@@ -139,23 +142,27 @@ struct Smem {
     static constexpr int UNION_END = STAGE_END > MERGE_END ? STAGE_END : MERGE_END;
     // M > 1: K/V tiles loaded by the whole block (own region, so the first tiles are in flight while q /
     // rel and the owner's convolutions are computed); 16-byte chunks are XOR-swizzled by key.
-    // BF16 caches: double-buffered 16-bit stages [2][KT][2][D], K rows bf16, V rows converted to fp16
-    // in place. E4M3 caches (full layers): two raw tiles [2][K: KT][D] + [V: KT][D] bytes (K chunks
-    // swizzled; K is read straight from them), V widened to fp16 in the staging region.
-    static constexpr int KT = F8 ? 64 : 32;              // keys per tile
+    // BF16 caches: double-buffered 16-bit stages [2][KT][2][D], K rows bf16, V rows fp16.
+    // E4M3 caches (full layers): two raw tiles [2][K: KT][D] + [V: KT][D] bytes (32 KB).
+    // TQ4 caches (full layers): four raw tiles [4][K: KT][64] + [V: KT][64] bytes (32 KB) + scales [4][2][KT] half.
+    static constexpr int KT = (F8 || TQ4) ? 64 : 32;     // keys per tile
     static constexpr int KVS = (UNION_END + 3) & ~3;     // 32 KB either way
-    static constexpr int KPS = KVS + (M > 1 ? 2 * KT * 2 * D * (F8 ? 1 : 2) / 4 : 0);  // kpos (int) [2][KT]
-    static constexpr int SRP = KPS + (M > 1 && !F8 ? 2 * KT : 0);      // rel_proj window [2][DREL][KT + MAXM]
-    static constexpr int TILE_END = SRP + (M > 1 && !F8 ? 2 * DREL * (KT + MAXM) : 0);
+    static constexpr int KPS = KVS + (M > 1 ? 8192 : 0); // 32 KB (all three formats use 32 KB here)
+    static constexpr int TQSC = KPS;                     // TQ4 M > 1: 4 tiles x 2 (K/V) x 64 uint32 = 2048 B (512 floats)
+    static constexpr int SRP = KPS + (M > 1 && FMT == 0 ? 2 * KT : (M > 1 && TQ4 ? 512 : 0));
+    static constexpr int TILE_END = SRP + (M > 1 && FMT == 0 ? 2 * DREL * (KT + MAXM) : 0);
     // dedicated regions
     static constexpr int GATE = (TILE_END + 3) & ~3;     // this block's output gates [ROWS][OD]
     static constexpr int SINK = GATE + ROWS * OD;        // [ROWS]
     static constexpr int NKV = (SINK + ROWS + 3) & ~3;   // new k/v bf16 [2][M][D] (as floats: M * D)
     static constexpr int RELP0 = NKV + M * D;            // rel_proj[:, 0..7] [16][8]
     static constexpr int NST = RELP0 + DREL * 8;         // advanced conv state [3][2][D]
+    static constexpr int TQC = (NST + 3 * 2 * D + 3) & ~3;                  // TQ4 new codes [2][M][64] bytes (32*M floats)
+    static constexpr int TQS = TQC + (TQ4 ? 2 * M * (tq4::kHeadCodeBytes / 4) : 0);  // TQ4 new scales [2][M] half
+    static constexpr int TQE = (TQS + (TQ4 ? M : 0) + 3) & ~3;
     // M > 1 tensor-core path: query rows r = 3 token + head, padded to NRP (multiple of 8)
     static constexpr int NRP = M > 1 ? (ROWS + 7) / 8 * 8 : 0;
-    static constexpr int QB = NST + 3 * 2 * D;           // q bf16 [NRP][D] (swizzled; as floats NRP D / 2)
+    static constexpr int QB = TQE;                       // q bf16 [NRP][D] (swizzled; as floats NRP D / 2)
     static constexpr int RELD = QB + NRP * D / 2;        // rel fp32 [NRP][16]
     static constexpr int PSTRIDE = KT + 8;               // fp16 per P row (80 B: conflict-free ldmatrix)
     static constexpr int PS = RELD + NRP * DREL;         // P as fp16 hi, lo [2][NRP][PSTRIDE]
@@ -296,6 +303,30 @@ __device__ __forceinline__ uint2 ld_kv8(const void* ptr, std::uint64_t pol) {
     return v;
 }
 
+__device__ __forceinline__ uint32_t ld_kv4(const void* ptr, std::uint64_t pol) {
+    uint32_t v;
+    if constexpr (l2::hinted<KV_L2>)
+        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                     : "=r"(v)
+                     : "l"(ptr), "l"(pol)
+                     : "memory");
+    else
+        asm volatile("ld.global.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ uint16_t ld_tq4_scale_raw(const void* ptr, std::uint64_t pol) {
+    uint16_t raw;
+    if constexpr (l2::hinted<KV_L2>)
+        asm volatile("ld.global.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(raw) : "l"(ptr), "l"(pol) : "memory");
+    else
+        asm volatile("ld.global.u16 %0, [%1];" : "=h"(raw) : "l"(ptr) : "memory");
+    return raw;
+}
+__device__ __forceinline__ float half_bits_to_float(uint16_t raw) {
+    return __half2float(*reinterpret_cast<const __half*>(&raw));
+}
+
 __device__ __forceinline__ long long ld_s64(const long long* ptr) {
     long long v;
     asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
@@ -344,23 +375,29 @@ __device__ __forceinline__ float clip_factor(float ss, float t) {
     return fminf(1.f, __fdividef(t, norm + 1e-6f));
 }
 
-template <typename KV>  // 8 dims of a cache row: uint4 = BF16, uint2 = E4M3
+template <typename KV>  // 8 dims of a cache row: uint4 = BF16, uint2 = E4M3, uint32_t = TQ4
 struct Buf {
     KV k[U], v[U];
+    uint16_t sk[U], sv[U];  // raw FP16 scale bits (used only when KV == uint32_t; deferred decode avoids load stall)
     int kp[U];    // key position, -1 = no key
     int dp[U];    // distance the rel_proj prefetch was made for
     float rp[U];  // rel_proj[c][dp] (0 if dp >= 1024)
 };
 
-template <int M, bool FULL, bool F8>
+// FMT: 0 = BF16, 1 = FP8 E4M3, 2 = TQ4 (TurboQuant 4-bit in signed-FWHT space)
+template <int M, bool FULL, int FMT>
 __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Params p) {
-    static_assert(FULL || !F8, "FP8 caches are full-layer only");
-    using CT = std::conditional_t<F8, __nv_fp8_storage_t, __nv_bfloat16>;  // cache element
-    using KV = std::conditional_t<F8, uint2, uint4>;                        // 8 dims of a cache row
+    constexpr bool F8 = FMT == 1;
+    constexpr bool TQ4 = FMT == 2;
+    static_assert(FULL || FMT == 0, "FP8 and TQ4 caches are full-layer only");
+    using CT = std::conditional_t<F8, __nv_fp8_storage_t, std::conditional_t<TQ4, std::uint8_t, __nv_bfloat16>>;
+    using KV = std::conditional_t<F8, uint2, std::conditional_t<TQ4, std::uint32_t, uint4>>;
     constexpr int KW = 8, ROWS = GQA * M;  // KW: key-slice warps of the M = 1 path
-    using L = Smem<M, F8>;
+    using L = Smem<M, FMT>;
     extern __shared__ __align__(16) float sm[];
     __nv_bfloat16(*s_nkv)[M][D] = reinterpret_cast<__nv_bfloat16(*)[M][D]>(sm + L::NKV);
+    std::uint8_t* const s_tqc = reinterpret_cast<std::uint8_t*>(sm + L::TQC);
+    __half* const s_tqs = reinterpret_cast<__half*>(sm + L::TQS);
 
     const int g = blockIdx.y, rank = blockIdx.x;  // cluster = the 16 blocks of KV head g; rank = blockIdx.x
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, half = lane >> 4, c = lane & 15;
@@ -401,15 +438,27 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             b.k[u] = b.v[u] = KV{};
             b.kp[u] = -1;
             if (j < old_end) {
-                const size_t off = (size_t(j) * HKV + g) * D + c * 8;
-                if constexpr (F8) {
-                    b.k[u] = ld_kv8(kc + off, kvpol);
-                    b.v[u] = ld_kv8(vc + off, kvpol);
+                if constexpr (TQ4) {
+                    const size_t base = size_t(j) * tq4::kRowBytes;
+                    const size_t coff = base + size_t(g) * tq4::kHeadCodeBytes + size_t(c) * 4;
+                    const size_t soff = base + tq4::kScaleOffset + size_t(g) * 2;
+                    b.k[u] = ld_kv4(kc + coff, kvpol);
+                    b.v[u] = ld_kv4(vc + coff, kvpol);
+                    b.sk[u] = ld_tq4_scale_raw(kc + soff, kvpol);
+                    b.sv[u] = ld_tq4_scale_raw(vc + soff, kvpol);
                 } else {
-                    b.k[u] = ld_kv(kc + off, kvpol);
-                    b.v[u] = ld_kv(vc + off, kvpol);
+                    const size_t off = (size_t(j) * HKV + g) * D + c * 8;
+                    if constexpr (F8) {
+                        b.k[u] = ld_kv8(kc + off, kvpol);
+                        b.v[u] = ld_kv8(vc + off, kvpol);
+                    } else {
+                        b.k[u] = ld_kv(kc + off, kvpol);
+                        b.v[u] = ld_kv(vc + off, kvpol);
+                    }
                 }
                 b.kp[u] = FULL ? j : int(ld_s64(p.kpos + j));
+            } else if constexpr (TQ4) {
+                b.sk[u] = b.sv[u] = 0;
             }
         }
     };
@@ -441,49 +490,76 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     auto dbase_of = [&](const int base) {
         return FULL ? p0 - (base + KT - 1) : 1 + ((p0 - 1 - (base + KT - 1)) & (WIN - 1));
     };
-    auto issue = [&](const int st, const int base) {  // BF16 caches (the E4M3 path streams raw tiles below)
-        for (int i = tid; i < KT * 2 * (D / 8); i += NT) {
-            const int key = i / (2 * (D / 8)), kv = (i / (D / 8)) % 2, ch = i % (D / 8), j = base + key;
-            const bool ok = j < L_old;
-            cp16z(reinterpret_cast<float*>(kvs + kv_off(st, key, kv, ch)),
-                  reinterpret_cast<const float*>((kv ? vc : kc) + (size_t(ok ? j : 0) * HKV + g) * D + ch * 8), ok,
-                  kvpol);
-        }
-        if constexpr (!FULL) {
-            for (int i = tid; i < KT; i += NT)  // low word of the int64 position
-                cp4z(reinterpret_cast<float*>(kps + st * KT + i),
-                     reinterpret_cast<const float*>(p.kpos + (base + i < L_old ? base + i : 0)), base + i < L_old);
-        }
-        const int dbase = dbase_of(base);
-        if (dbase < EXT) {
-            for (int i = tid; i < DREL * NE; i += NT) {
-                const int c2 = i / NE, e = i % NE, d = dbase + e;
-                const bool ok = d >= 0 && d < EXT;
-                cp4z(srp + (st * DREL + c2) * (KT + MAXM) + e, p.rel_proj + c2 * EXT + (ok ? d : 0), ok);
+    auto issue = [&](const int st, const int base) {  // BF16 caches (E4M3 / TQ4 use dedicated paths)
+        if constexpr (FMT == 0) {
+            for (int i = tid; i < KT * 2 * (D / 8); i += NT) {
+                const int key = i / (2 * (D / 8)), kv = (i / (D / 8)) % 2, ch = i % (D / 8), j = base + key;
+                const bool ok = j < L_old;
+                cp16z(reinterpret_cast<float*>(kvs + kv_off(st, key, kv, ch)),
+                      reinterpret_cast<const float*>((kv ? vc : kc) + (size_t(ok ? j : 0) * HKV + g) * D + ch * 8), ok,
+                      kvpol);
             }
+            if constexpr (!FULL) {
+                for (int i = tid; i < KT; i += NT)  // low word of the int64 position
+                    cp4z(reinterpret_cast<float*>(kps + st * KT + i),
+                         reinterpret_cast<const float*>(p.kpos + (base + i < L_old ? base + i : 0)), base + i < L_old);
+            }
+            const int dbase = dbase_of(base);
+            if (dbase < EXT) {
+                for (int i = tid; i < DREL * NE; i += NT) {
+                    const int c2 = i / NE, e = i % NE, d = dbase + e;
+                    const bool ok = d >= 0 && d < EXT;
+                    cp4z(srp + (st * DREL + c2) * (KT + MAXM) + e, p.rel_proj + c2 * EXT + (ok ? d : 0), ok);
+                }
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    // E4M3 caches, M > 1: tile t of this block (keys rank KT + t CS KT ..) is copied as raw E4M3 rows into
-    // slot t % NRAW of the stage region: K rows with their 16-byte chunks XOR-swizzled by key (read
-    // straight into mma fragments), then V rows (widened to fp16 in the staging region, which is dead once
-    // q / rel and the owner's convs are done). Every call commits a group (empty past the end), so the
-    // group count per tile is fixed.
-    constexpr int NRAW = 2, RAWB = KT * 2 * D;  // E4M3 tiles in flight, bytes per tile
-    static_assert(!F8 || M == 1 || (NRAW * RAWB <= 2 * KT * 2 * D && KT * D * 2 <= L::UNION_END * 4),
-                  "E4M3 tiles and the widened V tile must fit the stage and staging regions");
+    // E4M3 / TQ4 caches, M > 1: raw tiles copied asynchronously into `raw` with cp.async.
+    // E4M3: NRAW=2 tiles x 16 KB = 32 KB; TQ4: NRAW=4 tiles x 8 KB = 32 KB (+ 2 KB aligned scale pairs in sm + L::TQSC).
+    constexpr int NRAW = TQ4 ? 4 : 2;
+    constexpr int RAWB = TQ4 ? (KT * 2 * tq4::kHeadCodeBytes) : (KT * 2 * D);
+    static_assert((!F8 && !TQ4) || M == 1 || (NRAW * RAWB <= 32768 && KT * D * 2 <= L::UNION_END * 4),
+                  "Raw tiles and widened V tile must fit the stage and staging regions");
     char* const raw = reinterpret_cast<char*>(sm + L::KVS);
-    __half* const wv = reinterpret_cast<__half*>(sm);  // E4M3: the widened V tile [KT][D], chunks swizzled
+    uint32_t* const raw_sc = reinterpret_cast<uint32_t*>(sm + L::TQSC);  // TQ4: [NRAW][2][KT] aligned pairs of FP16 scales
+    __half* const wv = reinterpret_cast<__half*>(sm);  // E4M3/TQ4: widened V tile [KT][D], chunks swizzled
+    const int sc_shift = (g & 1) * 16;  // select low or high half of the 4-byte aligned head pair (g & ~1, g | 1)
+    auto get_raw_sc = [&](int slot, int kv, int key) -> float {
+        return half_bits_to_float(uint16_t((raw_sc[(slot * 2 + kv) * KT + key] >> sc_shift) & 0xffffu));
+    };
     auto issue_raw = [&](const int t) {
         const int base = rank * KT + t * CS * KT;
         if (base < L_old) {
-            for (int i = tid; i < KT * 2 * (D / 16); i += NT) {
-                const int key = i / (2 * (D / 16)), kv = (i / (D / 16)) % 2, ch = i % (D / 16), j = base + key;
-                const bool ok = j < L_old;
-                char* dst = raw + (t % NRAW) * RAWB + kv * KT * D + key * D + (kv ? ch : ch ^ (key & 7)) * 16;
-                cp16z(reinterpret_cast<float*>(dst),
-                      reinterpret_cast<const float*>((kv ? vc : kc) + (size_t(ok ? j : 0) * HKV + g) * D + ch * 16), ok,
-                      kvpol);
+            if constexpr (TQ4) {
+                // 64 keys x 2 (K/V) x 4 (16B chunks) = 512 chunks = 2 cp.async per thread
+                for (int i = tid; i < KT * 2 * 4; i += NT) {
+                    const int key = i >> 3, kv = (i >> 2) & 1, ch = i & 3, j = base + key;
+                    const bool ok = j < L_old;
+                    char* dst = raw + (t % NRAW) * RAWB + kv * KT * tq4::kHeadCodeBytes + key * tq4::kHeadCodeBytes +
+                                (kv ? ch : (ch ^ (key & 3))) * 16;
+                    cp16z(reinterpret_cast<float*>(dst),
+                          reinterpret_cast<const float*>((kv ? vc : kc) + size_t(ok ? j : 0) * tq4::kRowBytes +
+                                                         size_t(g) * tq4::kHeadCodeBytes + size_t(ch) * 16),
+                          ok, kvpol);
+                }
+                if (tid < KT * 2) {
+                    const int kv = tid / KT, key = tid % KT, j = base + key;
+                    const bool ok = j < L_old;
+                    cp4z(reinterpret_cast<float*>(&raw_sc[((t % NRAW) * 2 + kv) * KT + key]),
+                         reinterpret_cast<const float*>((kv ? vc : kc) + size_t(ok ? j : 0) * tq4::kRowBytes +
+                                                        tq4::kScaleOffset + size_t(g & ~1) * 2),
+                         ok);
+                }
+            } else {
+                for (int i = tid; i < KT * 2 * (D / 16); i += NT) {
+                    const int key = i / (2 * (D / 16)), kv = (i / (D / 16)) % 2, ch = i % (D / 16), j = base + key;
+                    const bool ok = j < L_old;
+                    char* dst = raw + (t % NRAW) * RAWB + kv * KT * D + key * D + (kv ? ch : ch ^ (key & 7)) * 16;
+                    cp16z(reinterpret_cast<float*>(dst),
+                          reinterpret_cast<const float*>((kv ? vc : kc) + (size_t(ok ? j : 0) * HKV + g) * D + ch * 16),
+                          ok, kvpol);
+                }
             }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
@@ -530,7 +606,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
     }
 
-    if constexpr (M > 1 && F8) {  // staged inputs as the oldest group, then the first NRAW tiles behind them
+    if constexpr (M > 1 && (F8 || TQ4)) {  // staged inputs as the oldest group, then the first NRAW tiles behind them
         asm volatile("cp.async.commit_group;" ::: "memory");
 #pragma unroll 1
         for (int t = 0; t < NRAW; ++t) issue_raw(t);
@@ -539,7 +615,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     } else {
         asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
-        if constexpr (M > 1) {
+        if constexpr (M > 1 && FMT == 0) {
             if (rank * KT < L_old) issue(0, rank * KT);  // in flight during q / rel and the owner's work
         }
     }
@@ -568,6 +644,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
                     x[e] = bf16r(x[e] * f);
                     if (p.log_scaling) x[e] = bf16r(x[e] * tau);
                 }
+                if constexpr (TQ4) tq4::fwht128_warp32_fwd(x, lane);
                 *qa = make_float4(x[0] * QSCALE, x[1] * QSCALE, x[2] * QSCALE, x[3] * QSCALE);
             } else {
                 float* ra = sm + L::REL + i * DREL + c;
@@ -592,6 +669,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
                 x[e] = bf16r(x[e] * f);
                 if (p.log_scaling) x[e] = bf16r(x[e] * tau);
             }
+            if constexpr (TQ4) tq4::fwht128_warp32_fwd(x, lane);
             if (rq < ROWS) {  // exact bf16 q for the tensor cores (scale applied to the scores)
                 __nv_bfloat16* qb = reinterpret_cast<__nv_bfloat16*>(sm + L::QB);
                 reinterpret_cast<uint2*>(qb + row * D + (((lane >> 1) ^ (row & 7)) * 8) + (lane & 1) * 4)[0] =
@@ -664,7 +742,11 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             const float ss = wsum(x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w);
             const float f = kv == 0 ? clip_factor(ss, CLIP_QK) : rsqrtf(ss / float(D) + 1e-6f);
             float y[4] = {x.x * f, x.y * f, x.z * f, x.w * f};
-            if constexpr (F8) {  // the values the cache will hold: BF16, then E4M3 (exact in BF16)
+            if constexpr (TQ4) {  // rotate + 4-bit Lloyd-Max quantize; s_nkv holds rotated dequantized values
+#pragma unroll
+                for (int e = 0; e < 4; ++e) y[e] = bf16r(y[e]);
+                tq4::quant_store_warp32(y, lane, s_tqc + pr * tq4::kHeadCodeBytes, &s_tqs[pr]);
+            } else if constexpr (F8) {  // the values the cache will hold: BF16, then E4M3 (exact in BF16)
 #pragma unroll
                 for (int e = 0; e < 4; ++e) y[e] = e4m3r(bf16r(y[e]));
             }
@@ -682,7 +764,11 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
 #pragma unroll
         for (int e = 0; e < 8; ++e) acc[i][e] = 0.f;
     }
-    auto compute = [&](const auto& b, const bool is_new) {  // Buf<uint4> (BF16) or Buf<uint2> (E4M3)
+    const float tq4_lut = TQ4 ? tq4::load_lut(lane) : 0.f;
+
+    auto compute = [&](const auto& b, const bool is_new) {  // Buf<uint4> (BF16), Buf<uint2> (E4M3), or Buf<uint32_t> (TQ4)
+        using V = std::decay_t<decltype(b.v[0])>;
+        constexpr bool IS_TQ4 = std::is_same_v<V, std::uint32_t>;
         float s[U][GQA];
         bool valid[U], need[U];
         int dist[U];
@@ -697,13 +783,15 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             dist[u] = d;
             any_need |= need[u];
             float kf[8];
-            unpack8(b.k[u], kf);
+            if constexpr (IS_TQ4) tq4::unpack8_unit(b.k[u], tq4_lut, kf);
+            else unpack8(b.k[u], kf);
 #pragma unroll
             for (int i = 0; i < GQA; ++i) {
                 float t = 0.f;
 #pragma unroll
                 for (int e = 0; e < 8; ++e) t = fmaf(qv[i][e], kf[e], t);
-                s[u][i] = hsum16(t);
+                if constexpr (IS_TQ4) s[u][i] = hsum16(t) * half_bits_to_float(b.sk[u]);
+                else s[u][i] = hsum16(t);
             }
         }
         if (__any_sync(0xffffffffu, any_need)) {
@@ -737,14 +825,15 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         for (int u = 0; u < U; ++u) {
             float vf[8];
             // a masked key's value may be anything (an unused cache slot): keep NaN/Inf out of 0 * v
-            using V = std::decay_t<decltype(b.v[0])>;
-            unpack8(valid[u] ? b.v[u] : V{}, vf);
+            if constexpr (IS_TQ4) tq4::unpack8_unit(valid[u] ? b.v[u] : 0u, tq4_lut, vf);
+            else unpack8(valid[u] ? b.v[u] : V{}, vf);
 #pragma unroll
             for (int i = 0; i < GQA; ++i) {
                 const float pu = exp2f(s[u][i] - mrun[i]);
                 lrun[i] += pu;
+                const float pw = IS_TQ4 ? (pu * (valid[u] ? half_bits_to_float(b.sv[u]) : 0.f)) : pu;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) acc[i][e] = fmaf(pu, vf[e], acc[i][e]);
+                for (int e = 0; e < 8; ++e) acc[i][e] = fmaf(pw, vf[e], acc[i][e]);
             }
         }
     };
@@ -802,23 +891,56 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         __syncthreads();
         // this block's partial (unnormalised o, then max and sum per row) to the workspace (L2)
         float* part = p.part + size_t(g * CS + rank) * ROWS * PSTR;
-        for (int idx = tid; idx < ROWS * (D / 4); idx += NT) {
-            const int row = idx / (D / 4), d4 = idx % (D / 4);
-            float mx = NEG_INIT;
+        if constexpr (TQ4) {
+            float4 o_reg = make_float4(0.f, 0.f, 0.f, 0.f);
+            float mx_reg = NEG_INIT, l_reg = 0.f;
+            const int row = tid / (D / 4), d4 = tid % (D / 4);
+            if (tid < ROWS * (D / 4)) {
+                float mx = NEG_INIT;
 #pragma unroll
-            for (int k = 0; k < KW; ++k) mx = fmaxf(mx, red_ml[(k * GQA + row) * 2]);
-            float l = 0.f;
-            float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
+                for (int k = 0; k < KW; ++k) mx = fmaxf(mx, red_ml[(k * GQA + row) * 2]);
+                float l = 0.f;
 #pragma unroll
-            for (int k = 0; k < KW; ++k) {
-                const int w = k * GQA + row;
-                const float f = exp2f(red_ml[w * 2] - mx);
-                l += red_ml[w * 2 + 1] * f;
-                const float4 a = reinterpret_cast<const float4*>(red_o + w * D)[d4];
-                o.x += a.x * f, o.y += a.y * f, o.z += a.z * f, o.w += a.w * f;
+                for (int k = 0; k < KW; ++k) {
+                    const int w = k * GQA + row;
+                    const float f = exp2f(red_ml[w * 2] - mx);
+                    l += red_ml[w * 2 + 1] * f;
+                    const float4 a = reinterpret_cast<const float4*>(red_o + w * D)[d4];
+                    o_reg.x += a.x * f, o_reg.y += a.y * f, o_reg.z += a.z * f, o_reg.w += a.w * f;
+                }
+                mx_reg = mx, l_reg = l;
             }
-            __stcg(reinterpret_cast<float4*>(part + row * PSTR) + d4, o);
-            if (d4 == 0) __stcg(reinterpret_cast<float2*>(part + row * PSTR + D), make_float2(mx, l));
+            __syncthreads();  // all threads done reading red_o[0..KW-1]
+            if (tid < ROWS * (D / 4)) {
+                reinterpret_cast<float4*>(red_o + row * D)[d4] = o_reg;
+                if (d4 == 0) __stcg(reinterpret_cast<float2*>(part + row * PSTR + D), make_float2(mx_reg, l_reg));
+            }
+            __syncthreads();
+            if (warp < ROWS) {  // inverse-rotate O = D H O' once per block before writing p.part
+                const float4 a = reinterpret_cast<const float4*>(red_o + warp * D)[lane];
+                float v[4] = {a.x, a.y, a.z, a.w};
+                tq4::fwht128_warp32_inv(v, lane);
+                __stcg(reinterpret_cast<float4*>(part + warp * PSTR) + lane, make_float4(v[0], v[1], v[2], v[3]));
+            }
+        } else {
+            for (int idx = tid; idx < ROWS * (D / 4); idx += NT) {
+                const int row = idx / (D / 4), d4 = idx % (D / 4);
+                float mx = NEG_INIT;
+#pragma unroll
+                for (int k = 0; k < KW; ++k) mx = fmaxf(mx, red_ml[(k * GQA + row) * 2]);
+                float l = 0.f;
+                float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+                for (int k = 0; k < KW; ++k) {
+                    const int w = k * GQA + row;
+                    const float f = exp2f(red_ml[w * 2] - mx);
+                    l += red_ml[w * 2 + 1] * f;
+                    const float4 a = reinterpret_cast<const float4*>(red_o + w * D)[d4];
+                    o.x += a.x * f, o.y += a.y * f, o.z += a.z * f, o.w += a.w * f;
+                }
+                __stcg(reinterpret_cast<float4*>(part + row * PSTR) + d4, o);
+                if (d4 == 0) __stcg(reinterpret_cast<float2*>(part + row * PSTR + D), make_float2(mx, l));
+            }
         }
     } else {
         // ---- M > 1 on tensor cores. Rows r = 3 token + head (NRP padded), tiles of KT keys loaded once
@@ -850,24 +972,36 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         };
         // 16-bit offset of 16-byte chunk ch8 of row `key` in a [rows][D] tile, chunks XOR-swizzled by key
         auto roff = [](int key, int ch8) { return key * D + ((ch8 ^ (key & 7)) * 8); };
-        // F8: the V rows of raw slot `slot` to fp16 in wv (exact for E4M3 values)
+        // F8 / TQ4: the V rows of raw slot `slot` to fp16 in wv
         auto expand_v = [&](const int slot) {
-            constexpr int NCH = KT * (D / 16) / NT;  // 16-byte E4M3 chunks per thread
-            static_assert(NCH * NT == KT * (D / 16), "chunks must divide over the block");
-#pragma unroll
-            for (int n = 0; n < NCH; ++n) {
-                const int i = tid + n * NT, key = i / (D / 16), ch = i % (D / 16);
-                const uint4 r = *reinterpret_cast<const uint4*>(raw + slot * RAWB + KT * D + key * D + ch * 16);
+            if constexpr (TQ4) {
+                // 64 keys x 4 (16B chunks = 32 dims) = 256 threads: 1 uint4/thread -> 4 x 8 FP16s
+                const int key = tid >> 2, ch4 = tid & 3;
+                const uint4 r = *reinterpret_cast<const uint4*>(raw + slot * RAWB + KT * tq4::kHeadCodeBytes +
+                                                                key * tq4::kHeadCodeBytes + ch4 * 16);
+                const float sc = get_raw_sc(slot, 1, key);
                 const uint32_t w[4] = {r.x, r.y, r.z, r.w};
 #pragma unroll
-                for (int h = 0; h < 2; ++h) {  // dims 16 ch + 8 h .. + 7
-                    uint32_t o[4];
+                for (int q = 0; q < 4; ++q)
+                    *reinterpret_cast<uint4*>(wv + roff(key, 4 * ch4 + q)) = tq4::unpack8_half(w[q], tq4_lut, sc);
+            } else {
+                constexpr int NCH = KT * (D / 16) / NT;  // 16-byte E4M3 chunks per thread
+                static_assert(NCH * NT == KT * (D / 16), "chunks must divide over the block");
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const float2 f = e4m3x2_f2((w[2 * h + e / 2] >> (16 * (e % 2))) & 0xffffu);
-                        o[e] = half2_of(f.x, f.y);
+                for (int n = 0; n < NCH; ++n) {
+                    const int i = tid + n * NT, key = i / (D / 16), ch = i % (D / 16);
+                    const uint4 r = *reinterpret_cast<const uint4*>(raw + slot * RAWB + KT * D + key * D + ch * 16);
+                    const uint32_t w[4] = {r.x, r.y, r.z, r.w};
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {  // dims 16 ch + 8 h .. + 7
+                        uint32_t o[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const float2 f = e4m3x2_f2((w[2 * h + e / 2] >> (16 * (e % 2))) & 0xffffu);
+                            o[e] = half2_of(f.x, f.y);
+                        }
+                        *reinterpret_cast<uint4*>(wv + roff(key, 2 * ch + h)) = make_uint4(o[0], o[1], o[2], o[3]);
                     }
-                    *reinterpret_cast<uint4*>(wv + roff(key, 2 * ch + h)) = make_uint4(o[0], o[1], o[2], o[3]);
                 }
             }
         };
@@ -900,18 +1034,36 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
 #pragma unroll
             for (int j = 0; j < NPW; ++j) a4[j][0] = a4[j][1] = a4[j][2] = a4[j][3] = 0.f;
             if (nn0 < NTN) {
+                const int key_kraw = km * 16 + gid;
 #pragma unroll
                 for (int ks = 0; ks < D / 16; ++ks) {
                     uint32_t af[4];
                     if constexpr (KRAW) {  // a0/a2: dims 4 t4 .. + 3 of key gid; a1/a3: key gid + 8
-                        const int key = km * 16 + gid;
-                        const char* kr = kraw + key * D + ((ks ^ (key & 7)) * 16) + 4 * t4;
-                        const uint32_t u0 = *reinterpret_cast<const uint32_t*>(kr);
-                        const uint32_t u1 = *reinterpret_cast<const uint32_t*>(kr + 8 * D);
-                        const float2 f0 = e4m3x2_f2(u0 & 0xffffu), f1 = e4m3x2_f2(u1 & 0xffffu);
-                        const float2 f2 = e4m3x2_f2(u0 >> 16), f3 = e4m3x2_f2(u1 >> 16);
-                        af[0] = pack2(f0.x, f0.y), af[1] = pack2(f1.x, f1.y);
-                        af[2] = pack2(f2.x, f2.y), af[3] = pack2(f3.x, f3.y);
+                        const int key = key_kraw;
+                        if constexpr (TQ4) {
+                            const int ch16 = ks >> 1, sub = (ks & 1) * 8 + 2 * t4;
+                            const char* kr = kraw + key * tq4::kHeadCodeBytes + ((ch16 ^ (key & 3)) * 16) + sub;
+                            const uint16_t u0 = *reinterpret_cast<const uint16_t*>(kr);
+                            const uint16_t u1 = *reinterpret_cast<const uint16_t*>(kr + 8 * tq4::kHeadCodeBytes);
+                            const float a00 = tq4::centroid(tq4_lut, u0 & 0xfu);
+                            const float a01 = tq4::centroid(tq4_lut, (u0 >> 4) & 0xfu);
+                            const float a02 = tq4::centroid(tq4_lut, (u0 >> 8) & 0xfu);
+                            const float a03 = tq4::centroid(tq4_lut, (u0 >> 12) & 0xfu);
+                            const float a10 = tq4::centroid(tq4_lut, u1 & 0xfu);
+                            const float a11 = tq4::centroid(tq4_lut, (u1 >> 4) & 0xfu);
+                            const float a12 = tq4::centroid(tq4_lut, (u1 >> 8) & 0xfu);
+                            const float a13 = tq4::centroid(tq4_lut, (u1 >> 12) & 0xfu);
+                            af[0] = pack2(a00, a01), af[1] = pack2(a10, a11);
+                            af[2] = pack2(a02, a03), af[3] = pack2(a12, a13);
+                        } else {
+                            const char* kr = kraw + key * D + ((ks ^ (key & 7)) * 16) + 4 * t4;
+                            const uint32_t u0 = *reinterpret_cast<const uint32_t*>(kr);
+                            const uint32_t u1 = *reinterpret_cast<const uint32_t*>(kr + 8 * D);
+                            const float2 f0 = e4m3x2_f2(u0 & 0xffffu), f1 = e4m3x2_f2(u1 & 0xffffu);
+                            const float2 f2 = e4m3x2_f2(u0 >> 16), f3 = e4m3x2_f2(u1 >> 16);
+                            af[0] = pack2(f0.x, f0.y), af[1] = pack2(f1.x, f1.y);
+                            af[2] = pack2(f2.x, f2.y), af[3] = pack2(f3.x, f3.y);
+                        }
                     } else {
                         const int q = lane >> 3, key = km * 16 + (q & 1) * 8 + (lane & 7);
                         ldsm_x4(smem_u32(kaddr(key, ks * 2 + (q >> 1))), af);
@@ -934,13 +1086,22 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
                         }
                     }
                 }
+                if constexpr (KRAW && TQ4) {
+                    const float sk0 = get_raw_sc(st, 0, key_kraw);
+                    const float sk1 = get_raw_sc(st, 0, key_kraw + 8);
+#pragma unroll
+                    for (int j = 0; j < NPW; ++j) {
+                        a4[j][0] *= sk0; a4[j][1] *= sk0;
+                        a4[j][2] *= sk1; a4[j][3] *= sk1;
+                    }
+                }
             }
 #pragma unroll
             for (int jt = 0; jt < NPW; ++jt) {
                 const int nn = nn0 + jt * nstep, r0 = nn * 8 + 2 * t4;
                 if (nn >= NTN) break;
                 const int dbase = dbase_of(base);
-                const bool staged = !F8 && !is_new && dbase < EXT;  // E4M3 tiles stage no rel_proj window
+                const bool staged = (FMT == 0) && !is_new && dbase < EXT;  // E4M3 / TQ4 tiles stage no rel_proj window
                 float sv[4];
 #pragma unroll
                 for (int v = 0; v < 4; ++v) {  // (key gid | gid + 8, row 2 t4 | 2 t4 + 1)
@@ -1051,27 +1212,28 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
                 uint4 u = make_uint4(0u, 0u, 0u, 0u);
                 if (key < M) u = reinterpret_cast<const uint4*>(&s_nkv[kv][key][0])[ch];
                 if (kv) u = make_uint4(to_half(u.x), to_half(u.y), to_half(u.z), to_half(u.w));
-                uint4* dst = F8 ? reinterpret_cast<uint4*>(wv + (kv ? 0 : 32 * D) + roff(key, ch))
-                                : reinterpret_cast<uint4*>(kvs + kv_off(1, key, kv, ch));
+                uint4* dst = (F8 || TQ4) ? reinterpret_cast<uint4*>(wv + (kv ? 0 : 32 * D) + roff(key, ch))
+                                         : reinterpret_cast<uint4*>(kvs + kv_off(1, key, kv, ch));
                 *dst = u;
             }
             __syncthreads();
-            if constexpr (F8)
+            if constexpr (F8 || TQ4)
                 consume([&](int key, int ch) { return reinterpret_cast<const __nv_bfloat16*>(wv + 32 * D + roff(key, ch)); },
                         [&](int key, int ch) { return wv + roff(key, ch); }, SmemK{}, nullptr, 0, 0, true, nothing);
             else
                 consume([&](int key, int ch) { return kvs + kv_off(1, key, 0, ch); },
                         [&](int key, int ch) { return kvs + kv_off(1, key, 1, ch); }, SmemK{}, nullptr, 1, 0, true, nothing);
         }
-        if constexpr (F8) {
+        if constexpr (F8 || TQ4) {
             int t = 0;
             for (int base = rank * KT; base < L_old; base += CS * KT, ++t) {
+                const int slot = t % NRAW;
                 asm volatile("cp.async.wait_group %0;" ::"n"(NRAW - 1) : "memory");  // this thread's part of tile t
                 __syncthreads();  // tile t landed for everyone; the previous tile's P V is done with wv
-                expand_v(t % NRAW);
+                expand_v(slot);
                 __syncthreads();
                 consume([&](int key, int ch) { return kvs + kv_off(0, key, 0, ch); },  // (unused: K is raw)
-                        [&](int key, int ch) { return wv + roff(key, ch); }, RawK{}, raw + (t % NRAW) * RAWB, 0, base,
+                        [&](int key, int ch) { return wv + roff(key, ch); }, RawK{}, raw + slot * RAWB, slot, base,
                         false, [&] { issue_raw(t + NRAW); });  // after the S items, this tile's slot is free
             }
         } else {
@@ -1089,18 +1251,47 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
 
         // this block's partial (unnormalised o, then max and sum per row) to the workspace (L2)
         float* part = p.part + size_t(g * CS + rank) * ROWS * PSTR;
+        if constexpr (TQ4) {
+            // Inverse-rotate each row O = D H O' in dead sm[0..ROWS*D) before writing p.part.
+            __syncthreads();
 #pragma unroll
-        for (int n = 0; n < NTN; ++n) {
+            for (int n = 0; n < NTN; ++n) {
 #pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                const int row = n * 8 + 2 * t4 + (v & 1), dim = warp * 16 + gid + (v >> 1) * 8;
-                if (row < ROWS) __stcg(part + row * PSTR + dim, oacc[n][v]);
+                for (int v = 0; v < 4; ++v) {
+                    const int row = n * 8 + 2 * t4 + (v & 1), dim = warp * 16 + gid + (v >> 1) * 8;
+                    if (row < ROWS) sm[row * D + dim] = oacc[n][v];
+                }
+                if (warp == 0 && gid == 0) {
+#pragma unroll
+                    for (int v = 0; v < 2; ++v) {
+                        const int row = n * 8 + 2 * t4 + v;
+                        if (row < ROWS)
+                            __stcg(reinterpret_cast<float2*>(part + row * PSTR + D), make_float2(mrow[n][v], lrow[n][v]));
+                    }
+                }
             }
-            if (warp == 0 && gid == 0) {
+            __syncthreads();
+            for (int row = warp; row < ROWS; row += NT / 32) {
+                const float4 a = reinterpret_cast<const float4*>(sm + row * D)[lane];
+                float v[4] = {a.x, a.y, a.z, a.w};
+                tq4::fwht128_warp32_inv(v, lane);
+                __stcg(reinterpret_cast<float4*>(part + row * PSTR) + lane, make_float4(v[0], v[1], v[2], v[3]));
+            }
+        } else {
 #pragma unroll
-                for (int v = 0; v < 2; ++v) {
-                    const int row = n * 8 + 2 * t4 + v;
-                    if (row < ROWS) __stcg(reinterpret_cast<float2*>(part + row * PSTR + D), make_float2(mrow[n][v], lrow[n][v]));
+            for (int n = 0; n < NTN; ++n) {
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    const int row = n * 8 + 2 * t4 + (v & 1), dim = warp * 16 + gid + (v >> 1) * 8;
+                    if (row < ROWS) __stcg(part + row * PSTR + dim, oacc[n][v]);
+                }
+                if (warp == 0 && gid == 0) {
+#pragma unroll
+                    for (int v = 0; v < 2; ++v) {
+                        const int row = n * 8 + 2 * t4 + v;
+                        if (row < ROWS)
+                            __stcg(reinterpret_cast<float2*>(part + row * PSTR + D), make_float2(mrow[n][v], lrow[n][v]));
+                    }
                 }
             }
         }
@@ -1160,18 +1351,33 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     // owner: the global writes, at the end so they delay nothing (and, for M > 1 on a ring, because the
     // overwritten slots were still being read)
     if (owner) {
-        for (int idx = tid; idx < 2 * M * 16; idx += NT) {  // new K/V rows
-            const int kv = idx / (M * 16), m = (idx / 16) % M, c8 = idx % 16;
-            const int row = FULL ? p0 + m : (p0 + m) & (WIN - 1);
-            const uint4 u = reinterpret_cast<const uint4*>(&s_nkv[kv][m][0])[c8];
-            CT* const dst = (kv ? vc : kc) + (size_t(row) * HKV + g) * D;
-            if constexpr (F8) {  // exact: the values are E4M3 already
-                float f[8];
-                unpack8(u, f);
-                reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
-                                                               pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
-            } else {
-                reinterpret_cast<uint4*>(dst)[c8] = u;
+        if constexpr (TQ4) {
+            for (int idx = tid; idx < 2 * M * 4; idx += NT) {  // 4 x 16B = 64B packed TQ4 codes per (kv, m)
+                const int kv = idx / (M * 4), m = (idx / 4) % M, c4 = idx % 4;
+                const int row = p0 + m;
+                const uint4 u = reinterpret_cast<const uint4*>(s_tqc + (kv * M + m) * tq4::kHeadCodeBytes)[c4];
+                CT* const dst = (kv ? vc : kc) + size_t(row) * tq4::kRowBytes + size_t(g) * tq4::kHeadCodeBytes;
+                reinterpret_cast<uint4*>(dst)[c4] = u;
+            }
+            if (tid < 2 * M) {
+                const int kv = tid / M, m = tid % M, row = p0 + m;
+                CT* const dst = (kv ? vc : kc) + size_t(row) * tq4::kRowBytes + tq4::kScaleOffset + size_t(g) * 2;
+                *reinterpret_cast<__half*>(dst) = s_tqs[kv * M + m];
+            }
+        } else {
+            for (int idx = tid; idx < 2 * M * 16; idx += NT) {  // new K/V rows
+                const int kv = idx / (M * 16), m = (idx / 16) % M, c8 = idx % 16;
+                const int row = FULL ? p0 + m : (p0 + m) & (WIN - 1);
+                const uint4 u = reinterpret_cast<const uint4*>(&s_nkv[kv][m][0])[c8];
+                CT* const dst = (kv ? vc : kc) + (size_t(row) * HKV + g) * D;
+                if constexpr (F8) {  // exact: the values are E4M3 already
+                    float f[8];
+                    unpack8(u, f);
+                    reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
+                                                                   pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
+                } else {
+                    reinterpret_cast<uint4*>(dst)[c8] = u;
+                }
             }
         }
         for (int idx = tid; idx < 3 * 2 * D; idx += NT) {  // conv states of this head's channels
@@ -1194,30 +1400,30 @@ struct Kernel {
     size_t smem;
 };
 
-template <int M, bool FULL, bool F8>
+template <int M, bool FULL, int FMT>
 Kernel kernel_of() {
     static const Kernel k = [] {
-        const KernelFn f = attn_decode_kernel<M, FULL, F8>;
+        const KernelFn f = attn_decode_kernel<M, FULL, FMT>;
 #if INGINE_HAS_SM90
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
 #endif
-        CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, F8>::BYTES)));
-        return Kernel{f, M, Smem<M, F8>::BYTES};
+        CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, FMT>::BYTES)));
+        return Kernel{f, M, Smem<M, FMT>::BYTES};
     }();
     return k;
 }
 
-template <bool FULL, bool F8 = false>
+template <bool FULL, int FMT = 0>
 Kernel select(int M) {
     switch (M) {
-        case 1: return kernel_of<1, FULL, F8>();
-        case 2: return kernel_of<2, FULL, F8>();
-        case 3: return kernel_of<3, FULL, F8>();
-        case 4: return kernel_of<4, FULL, F8>();
-        case 5: return kernel_of<5, FULL, F8>();
-        case 6: return kernel_of<6, FULL, F8>();
-        case 7: return kernel_of<7, FULL, F8>();
-        default: return kernel_of<8, FULL, F8>();
+        case 1: return kernel_of<1, FULL, FMT>();
+        case 2: return kernel_of<2, FULL, FMT>();
+        case 3: return kernel_of<3, FULL, FMT>();
+        case 4: return kernel_of<4, FULL, FMT>();
+        case 5: return kernel_of<5, FULL, FMT>();
+        case 6: return kernel_of<6, FULL, FMT>();
+        case 7: return kernel_of<7, FULL, FMT>();
+        default: return kernel_of<8, FULL, FMT>();
     }
 }
 
@@ -1277,7 +1483,8 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     require(a.proj && a.q_scale && a.r_scale && a.rel_proj && a.k_conv && a.v_conv && a.conv_k_state &&
                 a.conv_v_state && a.k_cache && a.v_cache && a.pos && a.workspace && a.out,
             "null argument");
-    require(full || !a.cache_fp8, "float8_e4m3fn caches are supported on full layers (window = 0) only");
+    require(full || (!a.cache_fp8 && !a.cache_tq4), "FP8 and TQ4 caches are supported on full layers (window = 0) only");
+    require(!(a.cache_fp8 && a.cache_tq4), "cache_fp8 and cache_tq4 are mutually exclusive");
     // device positions and loop bounds are int32; 2^30 leaves headroom for the tile strides
     require(a.cache_rows >= 1 && a.cache_rows <= (int64_t(1) << 30), "caches hold 1..2^30 positions");
     if (!full) {
@@ -1305,7 +1512,8 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     p.counter = static_cast<int*>(a.workspace);
     p.part = reinterpret_cast<float*>(static_cast<char*>(a.workspace) + WS_PART);
     p.out = a.out;
-    const Kernel k = full ? (a.cache_fp8 ? select<true, true>(M) : select<true>(M)) : select<false>(M);
+    const Kernel k = full ? (a.cache_tq4 ? select<true, 2>(M) : (a.cache_fp8 ? select<true, 1>(M) : select<true, 0>(M)))
+                          : select<false, 0>(M);
     cudaLaunchAttribute attrs[2];
     const cudaLaunchConfig_t cfg = launch_config(k, stream, attrs);
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, k.fn, p));
