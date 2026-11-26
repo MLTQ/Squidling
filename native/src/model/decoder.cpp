@@ -182,12 +182,16 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     a.out = bf16m(b.attn_out);
     if (layer.full) {
       const int fi = FULL_INDEX[v];
+      const int anc = st.kv_loopdelta ? FULL_ANCHOR[fi] : -1;
       a.k_conv = f32p(layer.k_static);
       a.v_conv = f32p(layer.v_static);
       a.k_cache = st.k_full_at(fi).data;
       a.v_cache = st.v_full_at(fi).data;
+      a.k_anchor = anc >= 0 ? st.k_full_at(anc).data : nullptr;
+      a.v_anchor = anc >= 0 ? st.v_full_at(anc).data : nullptr;
       a.cache_fp8 = st.kv_fp8;
-      a.cache_tq4 = st.kv_tq4;
+      a.cache_tq4 = st.kv_tq4 || (st.kv_loopdelta && anc < 0);
+      a.cache_ld2 = st.kv_loopdelta && anc >= 0;
       a.cache_rows = st.max_ctx;
       a.kpos = nullptr;
       a.window = 0;
@@ -198,8 +202,11 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       a.v_conv = f32p(layer.v_conv);
       a.k_cache = st.k_ring_at(ri).data;
       a.v_cache = st.v_ring_at(ri).data;
+      a.k_anchor = nullptr;
+      a.v_anchor = nullptr;
       a.cache_fp8 = false;
       a.cache_tq4 = false;
+      a.cache_ld2 = false;
       a.cache_rows = WINDOW;
       a.kpos = st.ring_pos_at(ri);
       a.window = WINDOW;

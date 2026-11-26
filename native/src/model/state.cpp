@@ -26,37 +26,51 @@ Tensor State::v_ring_at(int ring) const {
 }
 std::int64_t* State::ring_pos_at(int ring) const { return ptr<std::int64_t>(ring_pos) + std::size_t(ring) * WINDOW; }
 Tensor State::k_full_at(int full) const {
-  if (kv_tq4) {
-    return rm(ptr<char>(k_full) + std::size_t(full) * max_ctx * TQ4_ROW_BYTES, DType::U8,
-              {max_ctx, static_cast<std::int32_t>(TQ4_ROW_BYTES)});
+  if (kv_tq4 || kv_loopdelta) {
+    return rm(ptr<char>(k_full) + full_off[full], DType::U8,
+              {max_ctx, static_cast<std::int32_t>(full_row_bytes[full])});
   }
   const std::size_t es = kv_fp8 ? 1 : 2;
   return rm(ptr<char>(k_full) + std::size_t(full) * max_ctx * KV_DIM * es, k_full.dtype, {max_ctx, KV_HEADS, HEAD_DIM});
 }
 Tensor State::v_full_at(int full) const {
-  if (kv_tq4) {
-    return rm(ptr<char>(v_full) + std::size_t(full) * max_ctx * TQ4_ROW_BYTES, DType::U8,
-              {max_ctx, static_cast<std::int32_t>(TQ4_ROW_BYTES)});
+  if (kv_tq4 || kv_loopdelta) {
+    return rm(ptr<char>(v_full) + full_off[full], DType::U8,
+              {max_ctx, static_cast<std::int32_t>(full_row_bytes[full])});
   }
   const std::size_t es = kv_fp8 ? 1 : 2;
   return rm(ptr<char>(v_full) + std::size_t(full) * max_ctx * KV_DIM * es, v_full.dtype, {max_ctx, KV_HEADS, HEAD_DIM});
 }
 
-State make_state(int max_ctx, bool kv_fp8, bool kv_tq4) {
+State make_state(int max_ctx, bool kv_fp8, bool kv_tq4, bool kv_loopdelta) {
   // the attention kernel keeps positions in int32 and caps full caches at 2^30 rows
   if (max_ctx < 1 || max_ctx > (1 << 30)) throw std::invalid_argument("max_ctx must be in 1..2^30");
-  if (kv_fp8 && kv_tq4) throw std::invalid_argument("kv_fp8 and kv_tq4 are mutually exclusive");
+  if (int(kv_fp8) + int(kv_tq4) + int(kv_loopdelta) > 1)
+    throw std::invalid_argument("kv_fp8, kv_tq4 and kv_loopdelta are mutually exclusive");
   State st;
   st.max_ctx = max_ctx;
   st.kv_fp8 = kv_fp8;
   st.kv_tq4 = kv_tq4;
+  st.kv_loopdelta = kv_loopdelta;
   st.k_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
   st.v_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
   st.ring_pos = zeros(st.storage, DType::I64, {NUM_SLIDING_VISITS, WINDOW});
   CUDA_CHECK(cudaMemset(st.ring_pos.data, 0xff, st.storage.back().bytes));  // -1
-  if (kv_tq4) {
-    st.k_full = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, max_ctx, static_cast<std::int32_t>(TQ4_ROW_BYTES)});
-    st.v_full = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, max_ctx, static_cast<std::int32_t>(TQ4_ROW_BYTES)});
+  std::size_t total_full_bytes = 0;
+  for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+    st.full_off[fi] = total_full_bytes;
+    if (kv_loopdelta) st.full_row_bytes[fi] = FULL_ANCHOR[fi] >= 0 ? LD2_ROW_BYTES : TQ4_ROW_BYTES;
+    else if (kv_tq4) st.full_row_bytes[fi] = TQ4_ROW_BYTES;
+    else st.full_row_bytes[fi] = std::size_t(KV_DIM) * (kv_fp8 ? 1 : 2);
+    total_full_bytes += std::size_t(max_ctx) * st.full_row_bytes[fi];
+  }
+  if (kv_tq4 || kv_loopdelta) {
+    st.storage.emplace_back(total_full_bytes);
+    CUDA_CHECK(cudaMemset(st.storage.back().p, 0, total_full_bytes));
+    st.k_full = rm(st.storage.back().p, DType::U8, {static_cast<std::int32_t>(total_full_bytes)});
+    st.storage.emplace_back(total_full_bytes);
+    CUDA_CHECK(cudaMemset(st.storage.back().p, 0, total_full_bytes));
+    st.v_full = rm(st.storage.back().p, DType::U8, {static_cast<std::int32_t>(total_full_bytes)});
   } else {
     const DType full = kv_fp8 ? DType::FP8_E4M3FN : DType::BF16;
     st.k_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, KV_HEADS, HEAD_DIM});

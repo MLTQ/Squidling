@@ -62,6 +62,7 @@ struct Args {
   bool generate = false;
   bool spec = false;  // --generate / --path with DSpark speculative decoding
   bool kv_tq4 = false;           // --kv-tq4: evaluate TurboQuant-4 full-attention KV against goldens
+  bool kv_loopdelta = false;     // --kv-loopdelta: evaluate LoopDelta-TQ full-attention KV against goldens
   bool probe_loop_delta = false; // --probe-loop-delta: measure cross-pass KV correlation on looped layers 11 & 17
   int path_tokens = 0;        // --path N
   double tie_margin = 0.5;    // --tie-margin X
@@ -369,6 +370,7 @@ int main(int argc, char** argv) {
     else if (k == "--generate") a.generate = true;
     else if (k == "--spec") a.spec = true;
     else if (k == "--kv-tq4") a.kv_tq4 = true;
+    else if (k == "--kv-loopdelta") a.kv_loopdelta = true;
     else if (k == "--probe-loop-delta") a.probe_loop_delta = true;
     else if (k == "--path") a.path_tokens = std::stoi(val());
     else if (k == "--tie-margin") a.tie_margin = std::stod(val());
@@ -410,14 +412,15 @@ int main(int argc, char** argv) {
       RuntimeOptions opt;
       opt.model_dir = a.model_dir;
       opt.ablation = key.first ? a.ablation : fs::path();
-      opt.kv_fp8 = !a.kv_tq4 && key.second;
+      opt.kv_fp8 = !a.kv_tq4 && !a.kv_loopdelta && key.second;
       opt.kv_tq4 = a.kv_tq4;
+      opt.kv_loopdelta = a.kv_loopdelta;
       opt.dense_fp8 = manifest.value("dense_fp8", true);
       opt.max_ctx = manifest.value("max_ctx", 8192);
       opt.prefill_chunk = manifest.value("prefill_chunk", 2048);
       opt.spec = a.generate && a.spec;
       std::printf("== %s model, %s full-attention KV\n", key.first ? "abliterated" : "original",
-                  a.kv_tq4 ? "TQ4" : (key.second ? "FP8" : "BF16"));
+                  a.kv_loopdelta ? "LoopDelta-TQ" : (a.kv_tq4 ? "TQ4" : (key.second ? "FP8" : "BF16")));
       if (a.path_tokens > 0) run_path(opt, cases, a, tot, gaps);
       else if (a.generate) run_generate(opt, cases, tot);
       else run_pieces(opt, cases, tot, a.probe_loop_delta);

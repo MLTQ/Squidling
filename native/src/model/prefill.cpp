@@ -254,14 +254,22 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     at.q = q_, at.T = T, at.pos0 = pos0, at.rel = rel_, at.proj = proj_, at.ld = R, at.out = attn_out_;
     if (layer.full) {
       const int fi = FULL_INDEX[v];
-      const std::size_t row_bytes = st.kv_tq4 ? TQ4_ROW_BYTES : std::size_t(KV_DIM) * (st.kv_fp8 ? 1 : 2);
+      const int anc = st.kv_loopdelta ? FULL_ANCHOR[fi] : -1;
+      const bool is_ld2 = st.kv_loopdelta && anc >= 0;
+      const bool is_tq4 = st.kv_tq4 || (st.kv_loopdelta && anc < 0);
+      const std::size_t row_bytes = st.full_row_bytes[fi];
       const std::size_t off = std::size_t(pos0) * row_bytes;
       void* kc = st.k_full_at(fi).data;
       void* vc = st.v_full_at(fi).data;
+      const void* akc = is_ld2 ? st.k_full_at(anc).data : nullptr;
+      const void* avc = is_ld2 ? st.v_full_at(anc).data : nullptr;
       ap.k_out = static_cast<char*>(kc) + off, ap.v_out = static_cast<char*>(vc) + off;
-      ap.out_fp8 = st.kv_fp8, ap.out_tq4 = st.kv_tq4;
+      ap.k_anchor = is_ld2 ? static_cast<const char*>(akc) + std::size_t(pos0) * TQ4_ROW_BYTES : nullptr;
+      ap.v_anchor = is_ld2 ? static_cast<const char*>(avc) + std::size_t(pos0) * TQ4_ROW_BYTES : nullptr;
+      ap.out_fp8 = st.kv_fp8, ap.out_tq4 = is_tq4, ap.out_ld2 = is_ld2;
       pk::attn_prep(ap, s);
-      at.k = kc, at.v = vc, at.kv_fp8 = st.kv_fp8, at.kv_tq4 = st.kv_tq4;
+      at.k = kc, at.v = vc, at.k_anchor = akc, at.v_anchor = avc;
+      at.kv_fp8 = st.kv_fp8, at.kv_tq4 = is_tq4, at.kv_ld2 = is_ld2;
       at.kpos = nullptr, at.bounds = nullptr, at.L = pos0 + T;
       at.window = 0;
     } else {
@@ -272,11 +280,13 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       // keys = cat(ring, chunk) as model.prefill reads them, before the ring takes the chunk's last rows
       pk::ring_gather(k_ring, v_ring, ring_pos, pos0, T, krows_, vrows_, kpos_, kpos_rows_, s);
       ap.k_out = krows_ + std::size_t(WINDOW) * KV_DIM, ap.v_out = vrows_ + std::size_t(WINDOW) * KV_DIM;
-      ap.out_fp8 = false, ap.out_tq4 = false;
+      ap.k_anchor = nullptr, ap.v_anchor = nullptr;
+      ap.out_fp8 = false, ap.out_tq4 = false, ap.out_ld2 = false;
       pk::attn_prep(ap, s);
       pk::ring_update(krows_, vrows_, pos0, T, k_ring, v_ring, ring_pos, s);
       pk::key_tile_bounds(kpos_, WINDOW + T, bounds_, s);
-      at.k = krows_, at.v = vrows_, at.kv_fp8 = false, at.kv_tq4 = false, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
+      at.k = krows_, at.v = vrows_, at.k_anchor = nullptr, at.v_anchor = nullptr;
+      at.kv_fp8 = false, at.kv_tq4 = false, at.kv_ld2 = false, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
       at.window = WINDOW;
     }
     pk::conv_state_update(st.conv_k_at(v), proj_ + SEG_BEGIN[SEG_K], R, T, KV_DIM, s);

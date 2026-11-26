@@ -66,10 +66,13 @@ struct AttnPrepParams {
   const float* conv_v = nullptr;
   __nv_bfloat16* q = nullptr;      // out [T, 24, 128]
   __nv_bfloat16* rel = nullptr;    // out [T, 24, 16]
-  void* k_out = nullptr;           // out [T, 8, 128] rows: bf16, fp8 e4m3 (out_fp8), or TQ4 (out_tq4)
+  void* k_out = nullptr;           // out [T, 8, 128] rows: bf16, fp8 e4m3 (out_fp8), TQ4 (out_tq4), or LD2 (out_ld2)
   void* v_out = nullptr;
+  const void* k_anchor = nullptr;  // LD2 only: pass-0 TQ4 anchor rows [T, 528]
+  const void* v_anchor = nullptr;
   bool out_fp8 = false;
   bool out_tq4 = false;
+  bool out_ld2 = false;
 };
 // model._qkv per token: q (scale, clip, tau, BF16), rel (scale, clip, tau, BF16), keys/values through the
 // static (sliding) or dynamic (full) conv, BF16, key clip / value RMS norm, stored at the cache precision.
@@ -81,10 +84,13 @@ void rel_logits(const __nv_bfloat16* rel, const float* rel_proj, int T, __nv_bfl
 
 struct AttnParams {
   const __nv_bfloat16* q = nullptr;  // [T, 24, 128]
-  const void* k = nullptr;           // key rows [L, 8, 128]: bf16, fp8 e4m3 (kv_fp8), or TQ4 (kv_tq4)
+  const void* k = nullptr;           // key rows [L, ...]: bf16, fp8 e4m3 (kv_fp8), TQ4 (kv_tq4), or LD2 (kv_ld2)
   const void* v = nullptr;
+  const void* k_anchor = nullptr;    // LD2 only: pass-0 TQ4 anchor rows [L, 528]
+  const void* v_anchor = nullptr;
   bool kv_fp8 = false;
   bool kv_tq4 = false;
+  bool kv_ld2 = false;
   const int* kpos = nullptr;         // positions of the L keys (padded to tiles with -1), or null: key j at j
   const int4* bounds = nullptr;      // key_tile_bounds of kpos (with kpos)
   int L = 0;

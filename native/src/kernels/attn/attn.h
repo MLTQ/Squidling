@@ -22,10 +22,13 @@ struct DecodeArgs {
   const float* v_conv = nullptr;
   float* conv_k_state = nullptr;    // fp32 [3, 1024]
   float* conv_v_state = nullptr;
-  void* k_cache = nullptr;          // [rows, 8, 128] bf16, float8_e4m3fn (cache_fp8), or TQ4 (cache_tq4)
+  void* k_cache = nullptr;          // [rows, ...] bf16, float8_e4m3fn (cache_fp8), TQ4 (cache_tq4), or LD2 (cache_ld2)
   void* v_cache = nullptr;
+  const void* k_anchor = nullptr;   // LD2 only: pass-0 TQ4 anchor cache
+  const void* v_anchor = nullptr;
   bool cache_fp8 = false;
   bool cache_tq4 = false;
+  bool cache_ld2 = false;
   std::int64_t cache_rows = 0;      // 1024 (sliding) or max_ctx (full), at most 2^30
   std::int64_t* kpos = nullptr;     // sliding: int64 [1024] slot positions (-1 = empty); full: unused
   const std::int64_t* pos = nullptr;  // int64 device, pos[0] = position of the first token

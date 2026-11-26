@@ -17,6 +17,7 @@
 // position j: the full-attention cache prefix) or explicit (kpos, the sliding ring + chunk rows) with per-tile
 // position bounds deciding which tiles are skipped, need no mask, or need the bias. CTAs run heaviest row tiles
 // (latest tokens) first.
+#include "kernels/common/loopdelta.cuh"
 #include "kernels/common/tq4.cuh"
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
@@ -48,19 +49,49 @@ struct Smem {
   int nlist;
 };
 
-// KV_FMT: 0 = BF16, 1 = FP8 E4M3, 2 = TQ4 (TurboQuant 4-bit in signed-FWHT space)
+// KV_FMT: 0 = BF16, 1 = FP8 E4M3, 2 = TQ4, 3 = LD2 (4-bit TQ4 anchor + 2-bit LoopDelta residual)
 template <int KV_FMT>
 struct KvRegs {
-  static constexpr int N = KV_FMT == 2 ? 1 : (KV_FMT == 1 ? 2 : 4);  // 16-byte loads per thread per matrix
+  static constexpr int N = KV_FMT >= 2 ? 1 : (KV_FMT == 1 ? 2 : 4);  // 16-byte loads per thread per matrix
   uint4 k[N], v[N];
-  float sk, sv;  // TQ4 per-head FP16 scales
+  uint2 dk, dv;        // LD2 8-byte (32 dims x 2-bit) delta chunks
+  float sk, sv;        // TQ4 / anchor per-head FP16 scales
+  __half2 mk, mv;      // LD2 (alpha, delta_scale)
   int kp;
 };
 
 template <int KV_FMT, bool EXPLICIT>
 __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, KvRegs<KV_FMT>& r) {
   const int tid = threadIdx.x;
-  if constexpr (KV_FMT == 2) {
+  if constexpr (KV_FMT == 3) {
+    const uint8_t* AK = static_cast<const uint8_t*>(p.k_anchor);
+    const uint8_t* AV = static_cast<const uint8_t*>(p.v_anchor);
+    const uint8_t* DK = static_cast<const uint8_t*>(p.k);
+    const uint8_t* DV = static_cast<const uint8_t*>(p.v);
+    const int row = tid >> 2, c = tid & 3;
+    const int j = j0 + row;
+    if (j < p.L) {
+      const size_t abase = size_t(j) * tq4::kRowBytes;
+      const size_t acoff = abase + size_t(g) * tq4::kHeadCodeBytes + size_t(c) * 16;
+      const size_t asoff = abase + tq4::kScaleOffset + size_t(g) * 2;
+      const size_t dbase = size_t(j) * ld2::kRowBytes;
+      const size_t dcoff = dbase + size_t(g) * ld2::kHeadCodeBytes + size_t(c) * 8;
+      const size_t dmoff = dbase + ld2::kMetaOffset + size_t(g) * 4;
+      r.k[0] = __ldg(reinterpret_cast<const uint4*>(AK + acoff));
+      r.v[0] = __ldg(reinterpret_cast<const uint4*>(AV + acoff));
+      r.sk = __half2float(__ldg(reinterpret_cast<const __half*>(AK + asoff)));
+      r.sv = __half2float(__ldg(reinterpret_cast<const __half*>(AV + asoff)));
+      r.dk = __ldg(reinterpret_cast<const uint2*>(DK + dcoff));
+      r.dv = __ldg(reinterpret_cast<const uint2*>(DV + dcoff));
+      r.mk = __ldg(reinterpret_cast<const __half2*>(DK + dmoff));
+      r.mv = __ldg(reinterpret_cast<const __half2*>(DV + dmoff));
+    } else {
+      r.k[0] = r.v[0] = make_uint4(0, 0, 0, 0);
+      r.dk = r.dv = make_uint2(0, 0);
+      r.sk = r.sv = 0.f;
+      r.mk = r.mv = __floats2half2_rn(0.f, 0.f);
+    }
+  } else if constexpr (KV_FMT == 2) {
     // 64 keys x 4 (16-byte code chunks per head) = 256 threads: exactly 1 uint4 load per thread!
     const uint8_t* K = static_cast<const uint8_t*>(p.k);
     const uint8_t* V = static_cast<const uint8_t*>(p.v);
@@ -124,7 +155,25 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint16_t u) {
 template <int KV_FMT, bool EXPLICIT>
 __device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<KV_FMT>& r) {
   const int tid = threadIdx.x;
-  if constexpr (KV_FMT == 2) {
+  if constexpr (KV_FMT == 3) {
+    const float lut = tq4::load_lut(tid & 31);
+    const int row = tid >> 2, c = tid & 3;
+    const uint32_t akw[4] = {r.k[0].x, r.k[0].y, r.k[0].z, r.k[0].w};
+    const uint32_t avw[4] = {r.v[0].x, r.v[0].y, r.v[0].z, r.v[0].w};
+    const uint16_t dkw[4] = {uint16_t(r.dk.x & 0xffffu), uint16_t(r.dk.x >> 16),
+                             uint16_t(r.dk.y & 0xffffu), uint16_t(r.dk.y >> 16)};
+    const uint16_t dvw[4] = {uint16_t(r.dv.x & 0xffffu), uint16_t(r.dv.x >> 16),
+                             uint16_t(r.dv.y & 0xffffu), uint16_t(r.dv.y >> 16)};
+    const float2 km = __half22float2(r.mk), vm = __half22float2(r.mv);
+    const float ka_eff = km.x * r.sk, va_eff = vm.x * r.sv;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      *reinterpret_cast<uint4*>(&s.k[buf][swz<DCH>(row, 4 * c + q)]) =
+          ld2::unpack8_bf16(akw[q], ka_eff, dkw[q], km.y, lut);
+      *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, 4 * c + q)]) =
+          ld2::unpack8_half(avw[q], va_eff, dvw[q], vm.y, lut);
+    }
+  } else if constexpr (KV_FMT == 2) {
     const float lut = tq4::load_lut(tid & 31);
     const int row = tid >> 2, c = tid & 3;
     const uint32_t kw[4] = {r.k[0].x, r.k[0].y, r.k[0].z, r.k[0].w};
@@ -231,7 +280,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   __syncthreads();
   if constexpr (EXPLICIT) ntiles = s.nlist;
 
-  if constexpr (KV_FMT == 2) {
+  if constexpr (KV_FMT >= 2) {
     // Rotate Q rows in-place into signed-FWHT space (Q' = H D Q) once before the key loop.
     uint16_t* stage = &s.k[0][0];
 #pragma unroll
@@ -385,7 +434,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
 
   // ---- epilogue
   const uint16_t* proj = reinterpret_cast<const uint16_t*>(p.proj);
-  if constexpr (KV_FMT == 2) {
+  if constexpr (KV_FMT >= 2) {
     // Inverse-rotate each row O = D H O' via warp-private [8][128] float buffer in dead s.k memory.
     float* const os = reinterpret_cast<float*>(&s.k[0][0]) + size_t(warp) * 8 * D;
 #pragma unroll
@@ -523,7 +572,11 @@ void attention(const AttnParams& p, cudaStream_t stream) {
   const bool expl = p.kpos != nullptr;
   if (expl && (!p.bounds || (p.L + BK - 1) / BK > kAttnMaxTiles))
     throw std::invalid_argument("prefill attention: explicit keys need bounds and at most 64 tiles");
-  if (p.kv_tq4) {
+  if (p.kv_ld2) {
+    if (!p.k_anchor || !p.v_anchor) throw std::invalid_argument("prefill attention: LD2 requires anchor pointers");
+    if (expl) launch<3, true>(p, stream);
+    else launch<3, false>(p, stream);
+  } else if (p.kv_tq4) {
     if (expl) launch<2, true>(p, stream);
     else launch<2, false>(p, stream);
   } else if (p.kv_fp8) {

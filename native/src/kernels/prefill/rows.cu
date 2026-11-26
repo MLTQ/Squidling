@@ -2,6 +2,7 @@
 // convolutions over time, message-gate pieces, taps, and the last row's logits. Arithmetic follows the PyTorch
 // reference operation by operation (separately rounded products/sums where torch runs separate kernels;
 // divisions by Python scalars as multiplications by the FP32 reciprocal, as torch does).
+#include "kernels/common/loopdelta.cuh"
 #include "kernels/common/tq4.cuh"
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
@@ -135,7 +136,15 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
       for (int q = 0; q < 4; ++q) y[q] = round_bf16(y[q] * r);
     }
     void* dst = kv == 0 ? p.k_out : p.v_out;
-    if (p.out_tq4) {
+    if (p.out_ld2) {
+      const uint8_t* const arow =
+          static_cast<const uint8_t*>(kv == 0 ? p.k_anchor : p.v_anchor) + size_t(t) * tq4::kRowBytes;
+      uint8_t* const drow = static_cast<uint8_t*>(dst) + size_t(t) * ld2::kRowBytes;
+      ld2::quant_store_warp32(y, lane, arow + warp * tq4::kHeadCodeBytes,
+                              reinterpret_cast<const __half*>(arow + tq4::kScaleOffset) + warp,
+                              drow + warp * ld2::kHeadCodeBytes,
+                              reinterpret_cast<__half2*>(drow + ld2::kMetaOffset) + warp);
+    } else if (p.out_tq4) {
       uint8_t* const row_dst = static_cast<uint8_t*>(dst) + size_t(t) * tq4::kRowBytes;
       tq4::quant_store_warp32(y, lane, row_dst + warp * tq4::kHeadCodeBytes,
                               reinterpret_cast<__half*>(row_dst + tq4::kScaleOffset) + warp);
