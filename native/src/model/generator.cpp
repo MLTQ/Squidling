@@ -66,6 +66,7 @@ class EngineGenerator final : public Generator {
         token_(sizeof(std::int32_t)),
         host_token_(sizeof(std::int32_t)) {
     if (options.prefill_chunk < 1) throw std::invalid_argument("prefill_chunk must be positive");
+    CUDA_CHECK(cudaGetDevice(&device_));
     if (options.spec) {
       const int dctx = std::min(options.max_ctx, std::max(16, options.draft_ctx));
       drafter_ = std::make_unique<Drafter>(options.model_dir, rt_.weights(), dctx, rt_.stream());
@@ -118,6 +119,9 @@ class EngineGenerator final : public Generator {
     head::SamplerRng rng;
     rng.seed = sampling.seed ? *sampling.seed : (std::uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
     std::lock_guard<std::mutex> lock(mutex_);
+    // Scheduler calls generate() on a worker thread whose default CUDA device is 0 (which may be the sidecar GPU
+    // when CUDA_DEVICE_ORDER=PCI_BUS_ID). Always bind the thread to the primary GPU where Runtime lives!
+    CUDA_CHECK(cudaSetDevice(device_));
 
     auto t = std::chrono::steady_clock::now();
     try {
@@ -146,6 +150,7 @@ class EngineGenerator final : public Generator {
   }
 
   ~EngineGenerator() override {
+    cudaSetDevice(device_);
     remove_release_hook(release_hook_);
     // nothing queued may outlive the graphs and buffers of the members destroyed below
     if (rt_.stream()) cudaStreamSynchronize(rt_.stream());
@@ -524,6 +529,7 @@ class EngineGenerator final : public Generator {
   std::size_t park_budget_ = 0;  // bytes
   std::uint64_t clock_ = 0;      // last use of a parked conversation
   bool parking_ = false;         // park_live is allocating
+  int device_ = 0;
   int release_hook_ = -1;
   std::mutex mutex_;
 };
