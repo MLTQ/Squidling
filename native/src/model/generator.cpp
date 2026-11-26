@@ -67,7 +67,8 @@ class EngineGenerator final : public Generator {
         host_token_(sizeof(std::int32_t)) {
     if (options.prefill_chunk < 1) throw std::invalid_argument("prefill_chunk must be positive");
     if (options.spec) {
-      drafter_ = std::make_unique<Drafter>(options.model_dir, rt_.weights(), options.max_ctx, rt_.stream());
+      const int dctx = std::min(options.max_ctx, std::max(16, options.draft_ctx));
+      drafter_ = std::make_unique<Drafter>(options.model_dir, rt_.weights(), dctx, rt_.stream());
       drafter_->capture();
       taps_ = DeviceBuffer(std::size_t(options.prefill_chunk) * NUM_TAPS * HIDDEN * 2);
       spec_ = std::make_unique<SpecLoop>(rt_, *drafter_);

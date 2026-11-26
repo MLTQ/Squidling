@@ -66,9 +66,10 @@ ingine::model::Sampling generation_defaults(const std::filesystem::path& model_d
 
 int main(int argc, char** argv) {
   std::string model_dir, host = "127.0.0.1", ablation, backend = "fast", model_id, log_level = "INFO";
-  int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1;
+  int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1, prefill_chunk = 3072,
+      draft_ctx = 65536, experts_fp4 = 0;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false,
-       kv_sidecar = false, spec = false, no_vision = false;
+       kv_sidecar = false, embed_cpu = false, spec = false, no_vision = false;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   double spec_threshold = 0.8, fake_delay = 0.02;
   // sampling defaults; negative: from generation_config.json
@@ -96,6 +97,13 @@ int main(int argc, char** argv) {
   ap.flag("--kv-sidecar",
           "Host full-attention KV caches on a secondary GPU via split-attention coprocessor (0 B full KV on primary)",
           &kv_sidecar);
+  ap.flag("--embed-cpu", "Keep embed.weight (0.93 GB BF16) in pinned CPU RAM via zero-copy reads (lossless)",
+          &embed_cpu);
+  ap.option("--experts-fp4", "", "Requantize N of the 4 MXFP8 MoE layers (L20..23) to NVFP4 on load (0..4; saves up to 1.91 GB)",
+            &experts_fp4);
+  ap.option("--prefill-chunk", "", "Tokens per prefill chunk (default 3072; 1024 saves ~0.75 GB VRAM)", &prefill_chunk);
+  ap.option("--draft-ctx", "", "Max global ring slots for DSpark drafter (default 65536; 8192 saves ~0.24 GB)",
+            &draft_ctx);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
   ap.option("--park-mb", "",
@@ -151,11 +159,15 @@ int main(int argc, char** argv) {
       options.model_dir = model_dir;
       options.ablation = ablation;
       options.max_ctx = max_ctx;
+      options.prefill_chunk = prefill_chunk;
+      options.draft_ctx = draft_ctx;
       options.dense_fp8 = dense_fp8;
       options.kv_fp8 = kv_fp8;
       options.kv_tq4 = kv_tq4;
       options.kv_loopdelta = kv_loopdelta;
       options.kv_sidecar = kv_sidecar;
+      options.embed_cpu = embed_cpu;
+      options.experts_fp4 = experts_fp4;
       options.spec = spec;
       options.spec_threshold = float(spec_threshold);
       options.park_mb = park_mb;

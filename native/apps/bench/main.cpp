@@ -138,9 +138,10 @@ std::string default_model_dir() {
 
 int main(int argc, char** argv) {
   std::string model_dir = default_model_dir(), backend = "fast", ablation, effort = "low", forced, forced_trace;
-  int max_ctx = 32768, tokens = 512, runs = 3, long_prompt = 0, needle_tokens = 0, forced_items = 0, forced_skip = 0,
-      forced_free = -1;
-  bool dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, spec = false;
+  int max_ctx = 32768, prefill_chunk = 3072, draft_ctx = 65536, experts_fp4 = 0, tokens = 512, runs = 3,
+      long_prompt = 0, needle_tokens = 0, forced_items = 0, forced_skip = 0, forced_free = -1;
+  bool dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, embed_cpu = false,
+       spec = false;
   double spec_threshold = 0.8, temperature = 0.0;
 
   ingine::serve::ArgParser ap("ingine-bench",
@@ -157,6 +158,10 @@ int main(int argc, char** argv) {
   ap.flag("--kv-tq4", "TurboQuant 4-bit FWHT full-attention KV caches (8.25 KiB/token)", &kv_tq4);
   ap.flag("--kv-loopdelta", "LoopDelta-TQ: 4-bit anchors + 2-bit cross-pass deltas (6.38 KiB/token)", &kv_loopdelta);
   ap.flag("--kv-sidecar", "Host full-attention KV caches on a secondary GPU (0 B full KV on primary)", &kv_sidecar);
+  ap.flag("--embed-cpu", "Keep embed.weight (0.93 GB BF16) in pinned CPU RAM via zero-copy reads", &embed_cpu);
+  ap.option("--experts-fp4", "", "Requantize N of L20..23 MXFP8 MoE layers to NVFP4 on load (0..4)", &experts_fp4);
+  ap.option("--prefill-chunk", "", "Tokens per prefill chunk (default 3072; 1024 saves ~0.75 GB)", &prefill_chunk);
+  ap.option("--draft-ctx", "", "Max global ring slots for DSpark drafter (default 65536)", &draft_ctx);
   ap.flag("--spec", "DSpark speculative decoding", &spec);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
@@ -182,11 +187,15 @@ int main(int argc, char** argv) {
     options.model_dir = model_dir;
     options.ablation = ablation;
     options.max_ctx = max_ctx;
+    options.prefill_chunk = prefill_chunk;
+    options.draft_ctx = draft_ctx;
     options.dense_fp8 = dense_fp8;
     options.kv_fp8 = kv_fp8;
     options.kv_tq4 = kv_tq4;
     options.kv_loopdelta = kv_loopdelta;
     options.kv_sidecar = kv_sidecar;
+    options.embed_cpu = embed_cpu;
+    options.experts_fp4 = experts_fp4;
     options.spec = spec;
     options.spec_threshold = float(spec_threshold);
     auto gen = ingine::model::make_generator(options);

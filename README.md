@@ -13,7 +13,8 @@ Forked from and built on top of [satellitedown/inkling-2-mini-abliterated-ingine
 | **Upstream FP8 (`--kv-fp8`)** | 16.00 KiB/tok | ~16K–32K (single 4090) | 97.9% top-1, KL `2.91e-3` | — |
 | **TurboQuant-4 (`--kv-tq4`)** | **8.25 KiB/tok** (3.88× vs BF16) | up to **256K–384K** (single 4090) | **PASS** — 96.2% top-1, KL `5.63e-3` | **271.1 tok/s** chat, **7,808 tok/s** 16K prefill |
 | **LoopDelta-TQ (`--kv-loopdelta`)** | **6.375 KiB/tok** (5.02× vs BF16) | up to **384K–512K** (single 4090) | **PASS** — 96.2% top-1, KL `6.70e-3` | **273.7 tok/s** chat, **310.4 tok/s** code, **7,854 tok/s** 16K prefill |
-| **LoopDelta-TQ + Sidecar (`--kv-loopdelta --kv-sidecar`)** | **0.00 GiB on 4090** / **6.38 GiB on 2070S** | **1,048,576 tokens (1M)** *(even with ~3.3 GiB desktop VRAM used on 4090)* | **PASS** — **97.7% top-1**, KL `5.94e-3` | **225.2 tok/s** chat, **132.2 tok/s @ 70.6K ctx** (Needle PASS!) |
+| **LoopDelta-TQ + Sidecar (`--kv-loopdelta --kv-sidecar`)** | **0.00 GiB on 4090** / **6.38 GiB on 2070S** (1M) | **1,048,576 tokens (1M)** *(even with ~3.3 GiB desktop VRAM used on 4090)* | **PASS** — **97.7% top-1**, KL `5.94e-3` | **225.2 tok/s** chat, **132.2 tok/s @ 70.6K ctx** |
+| **Slim + Fast Pack (`--embed-cpu --experts-fp4 4 --prefill-chunk 1024 --draft-ctx 8192`)** | **`16.89 GB` total on 4090** (**-3.86 GB!**) + `3.19 GiB` on 2070S (512K) | **512K–1M tokens** + **`8.6+ GiB` combined free VRAM** for co-resident TTS/STT! | **PASS** — **97.7% top-1**, KL `7.31e-3` | **231.5 tok/s** chat, **224.5 tok/s** code, **142.1 tok/s @ 70.6K ctx**, **2,540 tok/s** 70.6K prefill (Needle PASS!) |
 
 ---
 
@@ -47,27 +48,38 @@ Implemented in [loopdelta.cuh](native/src/kernels/common/loopdelta.cuh):
 ### 4. Multi-GPU Split-Attention Sidecar (`--kv-sidecar`) — 1M Context Over Consumer PCIe
 Implemented in [sidecar.h](native/src/kernels/sidecar/sidecar.h) and [sidecar.cu](native/src/kernels/sidecar/sidecar.cu) (compiled for `sm_75;89`):
 - **Why naive offload fails:** On consumer dual-GPU boards without PCIe P2P (`PHB`, P2P=0), bulk streaming KV caches between an RTX 2070 SUPER and RTX 4090 hits only **1.53 GB/s** (`~1,450 ms/step` at 256K — unusable; see [tools/bench_sidecar.cu](tools/bench_sidecar.cu)).
+- **16-Token Head-Major Tiled KV Layout:** Packs 16 consecutive tokens per KV head into contiguous tiles (`1024 B codes + 32 B FP16 scales` = 1 exact GDDR6 sector for TQ4; `512 B codes + 64 B __half2 metas` = 2 exact sectors for LD2), eliminating 1.57× GDDR6 sector amplification with zero extra VRAM.
 - **Split-Attention Coprocessor over a Zero-Copy PCIe Atomic Doorbell:**
   - All 8 full-attention KV caches live **100% on the secondary GPU** (0 bytes on the 4090).
-  - Each full-attention decode visit launches **one single 4090 kernel** that writes ~21 KiB of rotated `Q/rel/new K,V` to mapped pinned host memory, rings a `.sys`-scope PCIe atomic doorbell (`st.release.sys` / `ld.acquire.sys`) to a dedicated worker thread pinned to the secondary GPU, executes double-buffered TQ4/LoopDelta-TQ FlashAttention locally in secondary VRAM, and reads back only the 12 KiB inverse-rotated output `O`.
+  - Each full-attention decode visit launches **one single 4090 kernel** that writes ~21 KiB of rotated `Q/rel/new K,V` to mapped pinned host memory, rings a `.sys`-scope PCIe atomic doorbell (`st.release.sys` / `ld.acquire.sys`) to a dedicated worker thread pinned to the secondary GPU, executes tiled FlashAttention locally in secondary VRAM (`U=2` prefetch for `M=1`, **Turing/Ada PTX `mma.sync.aligned.m16n8k8` Tensor Cores** for `M=2..8`), and reads back only the 12 KiB inverse-rotated output `O`.
   - **Zero `cudaLaunchHostFunc`:** 100% compatible with CUDA Graphs and **`--spec` `cudaGraphCondTypeSwitch`** speculative decoding!
-  - **Prefill:** Runs **Turing/Ada Tensor Core (`wmma` FP16→FP32) FlashAttention** natively on the sidecar GPU.
+  - **Register-Resident FlashAttention-2 Prefill:** Keeps `Q`, `S`, `P`, and `O` 100% in registers using PTX `mma.sync.aligned.m16n8k8` (only `12.8 KiB` shared memory vs `58.8 KiB`, **2.69× faster** at 70.6K context!).
 
-#### Measured Multi-GPU Benchmarks (RTX 4090 + RTX 2070 SUPER, LoopDelta-TQ, 1M Cache Allocated)
+### 5. Co-Resident VRAM Slim Pack (Run Alongside TTS / STT Models)
+Free **`3.86 GB`** on the RTX 4090 (`20.75 GB → 16.89 GB`) with **zero loss in top-1 agreement (`97.7%`)**:
+- `--embed-cpu`: Pins `embed.weight` (`0.93 GB` BF16) in hugepage mapped host RAM via zero-copy PCIe row lookups (**bit-exact**, `< 2 µs/step`).
+- `--experts-fp4 4`: Requantizes the 4 MXFP8 MoE layers (L20–23, `4.20 GB`) to Inkling's native NVFP4 (`2.29 GB`) on GPU at load time (**-1.91 GB** + faster decode!).
+- `--prefill-chunk 1024`: Shrinks persistent prefill scratch from `1.12 GB → 0.37 GB` (**-0.75 GB**, lossless).
+- `--draft-ctx 8192`: Caps the DSpark drafter global ring (**-0.24 GB**, lossless).
+- Combined with `--kv-sidecar --max-ctx 524288` (3.19 GiB KV on 2070S), leaves **~4.3 GiB free on the RTX 4090 AND ~4.3 GiB free on the RTX 2070 SUPER** (or **~5.9 GiB free on 2070S** at 256K) to run co-resident TTS/STT models (e.g. Scuttle, ReverbTTS) simultaneously!
 
-- **Needle-in-a-Haystack (70,642 tokens, passphrase buried at 35% depth):**
+#### Measured Multi-GPU Benchmarks (RTX 4090 + RTX 2070 SUPER, LoopDelta-TQ, 16-Token Tiled + `m16n8k8` Tensor Cores)
+
+- **Needle-in-a-Haystack (70,642 tokens, passphrase buried at 35% depth, full Slim+Fast stack):**
   - **Retrieval:** **PASS** (verbatim recovery of `SQUIDLING-ALPHA-7392-NEON`)
-  - **Decode speed at 70,642 context:** **132.2 tok/s** (`--spec`)
-- **8-visit sidecar decode scaling (`kernels_sidecar`, full 4090 doorbell → 2070S FlashAttention → 4090 epilogue):**
+  - **Prefill (70,642 tokens):** **2,540 tok/s** (`27.81 s`, up from `945 tok/s / 74.74 s`!)
+  - **Decode at 70,642 context (`--spec`):** **142.1 tok/s**
+  - **RTX 4090 footprint:** **`16.89 GB`**
+- **8-visit sidecar decode scaling (`kernels_sidecar`, full 4090 doorbell → 2070S Tensor Core FlashAttention → 4090 epilogue):**
 
-| Context Length | 8-Visit Sidecar (`M=1`) | Est. E2E Plain (`M=1`) | 8-Visit Sidecar (`M=4`) | Est. E2E `--spec` (~3 tok/verify) |
+| Context Length | 8-Visit Sidecar (`M=1`) | Est. E2E Plain (`M=1`) | 8-Visit Sidecar (`M=4`, `m16n8k8` TC) | Est. E2E `--spec` (~3 tok/verify) |
 |---:|---:|---:|---:|---:|
-| 16K | 2.22 ms | ~78.6 tok/s | 8.47 ms | ~143.1 tok/s |
-| 64K | 5.79 ms | ~61.4 tok/s | 19.59 ms | ~93.5 tok/s *(132.2 tok/s measured @ 70.6K)* |
-| 128K | 10.07 ms | ~48.6 tok/s | 28.18 ms | ~73.7 tok/s |
-| 256K | 19.42 ms | ~33.4 tok/s | 51.99 ms | ~46.5 tok/s |
-| 512K | 38.11 ms | ~20.6 tok/s | 100.08 ms | ~26.6 tok/s |
-| **1,000,000 (1M)** | **72.61 ms** | **~12.0 tok/s** | **186.83 ms** | **~15.1 tok/s** |
+| 16K | 2.04 ms | ~79.8 tok/s | **3.05 ms** | **~192.9 tok/s** |
+| 64K | 4.87 ms | ~65.1 tok/s | **6.38 ms** | **~158.9 tok/s** *(142.1 tok/s measured @ 70.6K)* |
+| 128K | 7.80 ms | ~54.6 tok/s | **10.26 ms** | **~131.8 tok/s** |
+| 256K | 13.94 ms | ~40.9 tok/s | **15.37 ms** | **~107.6 tok/s** |
+| 524K (512K) | 24.57 ms | ~28.5 tok/s | **28.72 ms** | **~72.8 tok/s** |
+| **1,000,000 (1M)** | **46.70 ms** (`230 GB/s`) | **~17.5 tok/s** | **52.83 ms** (`204 GB/s`, **3.54× faster!**) | **~45.9 tok/s** |
 
 ---
 
@@ -89,12 +101,22 @@ cmake --build --preset dev
 
 ### Run Server (OpenAI-Compatible API)
 
+**Co-Resident Slim + Fast (512K Context, `16.89 GB` on 4090, `~4.3 GiB` free on BOTH GPUs for TTS/STT):**
+```bash
+CUDA_DEVICE_ORDER=PCI_BUS_ID ./native/build/apps/serve/ingine-serve \
+  --model-dir models/Inkling-2-Mini \
+  --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \
+  --engine --dense-fp8 --kv-loopdelta --kv-sidecar --embed-cpu --experts-fp4 4 \
+  --prefill-chunk 1024 --draft-ctx 8192 --no-vision --spec --max-ctx 524288
+```
+
 **1M Context across RTX 4090 + secondary `sm_75+` GPU (`--kv-loopdelta --kv-sidecar`):**
 ```bash
 CUDA_DEVICE_ORDER=PCI_BUS_ID ./native/build/apps/serve/ingine-serve \
   --model-dir models/Inkling-2-Mini \
   --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \
-  --engine --dense-fp8 --kv-loopdelta --kv-sidecar --spec --max-ctx 1048576
+  --engine --dense-fp8 --kv-loopdelta --kv-sidecar --embed-cpu --experts-fp4 4 \
+  --prefill-chunk 1024 --draft-ctx 8192 --spec --max-ctx 1048576
 ```
 
 **Single RTX 4090 (`--kv-loopdelta` or `--kv-tq4`):**

@@ -16,6 +16,12 @@ namespace ingine::model {
 void f32_to_bf16_rows(const float* src, int rows, int cols, __nv_bfloat16* dst, std::int64_t dst_stride,
                       cudaStream_t stream);
 
+// Requantizes an MXFP8 expert weight tensor [E, R, K] (F8_E4M3 codes + U8 E8M0 block-32 scales) into
+// Inkling-2-Mini's NVFP4 format (U8 packed E2M1 [E, R, K/2] + F8_E4M3 block-16 scales [E, R, K/16] +
+// FP32 per-expert outer factors [E]).
+void mxfp8_to_nvfp4(const void* mx_w, const void* mx_scale, int E, int R, int K, void* nv_w, void* nv_scale,
+                    float* nv_factor, cudaStream_t stream);
+
 // Device pointers of the recurrent decode state a step overwrites besides the cache rows at its own
 // positions: the conv states (fp32 [48, 3, C], oldest input first; C = KV_DIM for k/v, HIDDEN for attn/mlp)
 // and the sliding rings (k/v bf16 [40, WINDOW, KV_DIM], positions int64 [40, WINDOW]).

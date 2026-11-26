@@ -64,6 +64,8 @@ struct Args {
   bool kv_tq4 = false;           // --kv-tq4: evaluate TurboQuant-4 full-attention KV against goldens
   bool kv_loopdelta = false;     // --kv-loopdelta: evaluate LoopDelta-TQ full-attention KV against goldens
   bool kv_sidecar = false;       // --kv-sidecar: run full-attention KV on secondary GPU sidecar
+  bool embed_cpu = false;        // --embed-cpu: keep embed.weight in pinned host RAM
+  int experts_fp4 = 0;           // --experts-fp4 N: requantize N of L20..23 MXFP8 layers to NVFP4
   bool probe_loop_delta = false; // --probe-loop-delta: measure cross-pass KV correlation on looped layers 11 & 17
   int path_tokens = 0;        // --path N
   double tie_margin = 0.5;    // --tie-margin X
@@ -373,6 +375,8 @@ int main(int argc, char** argv) {
     else if (k == "--kv-tq4") a.kv_tq4 = true;
     else if (k == "--kv-loopdelta") a.kv_loopdelta = true;
     else if (k == "--kv-sidecar") a.kv_sidecar = true;
+    else if (k == "--embed-cpu") a.embed_cpu = true;
+    else if (k == "--experts-fp4") a.experts_fp4 = std::stoi(val());
     else if (k == "--probe-loop-delta") a.probe_loop_delta = true;
     else if (k == "--path") a.path_tokens = std::stoi(val());
     else if (k == "--tie-margin") a.tie_margin = std::stod(val());
@@ -418,6 +422,8 @@ int main(int argc, char** argv) {
       opt.kv_tq4 = a.kv_tq4;
       opt.kv_loopdelta = a.kv_loopdelta;
       opt.kv_sidecar = a.kv_sidecar;
+      opt.embed_cpu = a.embed_cpu;
+      opt.experts_fp4 = a.experts_fp4;
       opt.dense_fp8 = manifest.value("dense_fp8", true);
       opt.max_ctx = manifest.value("max_ctx", 8192);
       opt.prefill_chunk = manifest.value("prefill_chunk", 2048);

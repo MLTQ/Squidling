@@ -2,6 +2,9 @@
 
 #include "core/device.h"
 
+#include <cuda_fp8.h>
+#include <cuda_fp16.h>
+
 #include <stdexcept>
 
 namespace ingine::model {
@@ -236,6 +239,112 @@ void f32_to_bf16_rows(const float* src, int rows, int cols, __nv_bfloat16* dst, 
   const long long n = (long long)rows * cols;
   if (n == 0) return;
   f32_to_bf16_rows_kernel<<<unsigned((n + 255) / 256), 256, 0, stream>>>(src, rows, cols, dst, dst_stride);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+__device__ __forceinline__ float e4m3_to_f32(std::uint8_t b) {
+  return __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3)));
+}
+
+__device__ __forceinline__ float e8m0_to_f32(std::uint8_t s) {
+  return s ? __uint_as_float(static_cast<std::uint32_t>(s) << 23) : __uint_as_float(0x00400000u);
+}
+
+__device__ __forceinline__ std::uint8_t quant_e2m1(float x) {
+  const std::uint8_t sgn = (x < 0.f) ? 8u : 0u;
+  const float a = fabsf(x);
+  std::uint8_t mag;
+  if (a < 1.75f) {
+    if (a < 0.75f) mag = (a < 0.25f) ? 0u : 1u;
+    else mag = (a < 1.25f) ? 2u : 3u;
+  } else {
+    if (a < 3.5f) mag = (a < 2.5f) ? 4u : 5u;
+    else mag = (a < 5.0f) ? 6u : 7u;
+  }
+  return static_cast<std::uint8_t>(sgn | mag);
+}
+
+// Pass 1: 1 block (256 threads) per expert -> per-expert global amax -> outer factor = amax / (6 * 448).
+__global__ void mxfp8_expert_amax_kernel(const std::uint8_t* __restrict__ mx_w,
+                                         const std::uint8_t* __restrict__ mx_scale, int R, int K,
+                                         float* __restrict__ nv_factor) {
+  const int e = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int blocks32 = R * (K / 32);
+  const std::uint8_t* ew = mx_w + std::size_t(e) * R * K;
+  const std::uint8_t* es = mx_scale + std::size_t(e) * blocks32;
+
+  float mx = 0.f;
+  for (int b = tid; b < blocks32; b += 256) {
+    const float sc = e8m0_to_f32(es[b]);
+    const std::uint8_t* wp = ew + std::size_t(b) * 32;
+    float bmax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) bmax = fmaxf(bmax, fabsf(e4m3_to_f32(wp[i])));
+    mx = fmaxf(mx, bmax * sc);
+  }
+  // Block reduction
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ float sm[8];
+  if ((tid & 31) == 0) sm[tid >> 5] = mx;
+  __syncthreads();
+  if (tid < 8) {
+    float v = sm[tid];
+    for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffu, v, o));
+    if (tid == 0) nv_factor[e] = (v > 0.f) ? (v / (6.0f * 448.0f)) : 1.0f;
+  }
+}
+
+// Pass 2: 1 thread per 16-element NVFP4 block -> E4M3 block scale + 8 packed E2M1 bytes.
+__global__ void mxfp8_to_nvfp4_pack_kernel(const std::uint8_t* __restrict__ mx_w,
+                                           const std::uint8_t* __restrict__ mx_scale, const float* __restrict__ factor,
+                                           int E, int R, int K, std::uint8_t* __restrict__ nv_w,
+                                           std::uint8_t* __restrict__ nv_scale) {
+  const std::size_t total_blocks16 = std::size_t(E) * R * (K / 16);
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_blocks16) return;
+
+  const std::size_t blocks16_per_e = std::size_t(R) * (K / 16);
+  const int e = static_cast<int>(idx / blocks16_per_e);
+  const float fac = factor[e];
+  const float mx_sc = e8m0_to_f32(mx_scale[idx >> 1]);
+  const std::uint8_t* src = mx_w + idx * 16;
+
+  float v[16];
+  float bmax = 0.f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    v[i] = e4m3_to_f32(src[i]) * mx_sc;
+    bmax = fmaxf(bmax, fabsf(v[i]));
+  }
+  const float raw_sc = (fac > 0.f) ? fminf(448.0f, bmax / (6.0f * fac)) : 0.f;
+  const __nv_fp8_storage_t sc_fp8 = __nv_cvt_float_to_fp8(raw_sc, __NV_SATFINITE, __NV_E4M3);
+  nv_scale[idx] = static_cast<std::uint8_t>(sc_fp8);
+  const float eff_sc = e4m3_to_f32(static_cast<std::uint8_t>(sc_fp8)) * fac;
+  const float inv_sc = (eff_sc > 0.f) ? (1.0f / eff_sc) : 0.f;
+
+  std::uint8_t* dst = nv_w + idx * 8;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const std::uint8_t c0 = quant_e2m1(v[2 * i] * inv_sc);
+    const std::uint8_t c1 = quant_e2m1(v[2 * i + 1] * inv_sc);
+    dst[i] = static_cast<std::uint8_t>(c0 | (c1 << 4));
+  }
+}
+
+}  // namespace
+
+void mxfp8_to_nvfp4(const void* mx_w, const void* mx_scale, int E, int R, int K, void* nv_w, void* nv_scale,
+                    float* nv_factor, cudaStream_t stream) {
+  mxfp8_expert_amax_kernel<<<E, 256, 0, stream>>>(static_cast<const std::uint8_t*>(mx_w),
+                                                 static_cast<const std::uint8_t*>(mx_scale), R, K, nv_factor);
+  const std::size_t total_blocks16 = std::size_t(E) * R * (K / 16);
+  const unsigned grid = static_cast<unsigned>((total_blocks16 + 255) / 256);
+  mxfp8_to_nvfp4_pack_kernel<<<grid, 256, 0, stream>>>(
+      static_cast<const std::uint8_t*>(mx_w), static_cast<const std::uint8_t*>(mx_scale), nv_factor, E, R, K,
+      static_cast<std::uint8_t*>(nv_w), static_cast<std::uint8_t*>(nv_scale));
   CUDA_CHECK(cudaGetLastError());
 }
 

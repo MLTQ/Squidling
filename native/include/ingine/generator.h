@@ -87,9 +87,15 @@ struct RuntimeOptions {
   std::filesystem::path model_dir, ablation;  // empty ablation: original model
   int max_ctx = 65536;
   // Tokens per prefill chunk. 3072 (the largest the sliding attention takes) reads a long prompt 6-10% faster
-  // than 2048 for 0.38 GB more scratch; results differ between chunk sizes only by rounding.
+  // than 2048 for 0.38 GB more scratch; 1024 saves ~0.75 GB of primary GPU scratch.
   int prefill_chunk = 3072;
+  // Max global ring slots for the DSpark speculative drafter (<= 65536; 8192 saves ~0.24 GB with zero target loss).
+  int draft_ctx = 65536;
   bool dense_fp8 = true, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, spec = false;
+  // Keep embed.weight (0.93 GB BF16) in pinned CPU RAM via zero-copy PCIe reads (bit-exact, <2 us/step).
+  bool embed_cpu = false;
+  // Requantize up to N of the 4 MXFP8 MoE layers (L20..23) to NVFP4 on load (0 = off, 3 = L20..22, 4 = L20..23).
+  int experts_fp4 = 0;
   float spec_threshold = 0.8f;
   // Conversation parking: device memory (MiB) for the checkpoints of conversations displaced by another
   // one, least recently used evicted, all released when a device allocation fails; 0 disables; negative:

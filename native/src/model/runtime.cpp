@@ -66,7 +66,7 @@ Runtime::Runtime(const RuntimeOptions& options) : options_(options) {
   if (options.max_ctx < 16) throw std::invalid_argument("max_ctx must be at least 16");
   if (options.kv_sidecar) kernels::sidecar::select_primary_device();
   CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
-  weights_ = load_weights(options.model_dir, options.dense_fp8, stream_);
+  weights_ = load_weights(options.model_dir, options.dense_fp8, stream_, options.embed_cpu, options.experts_fp4);
   ablation_ = load_ablation(options.ablation);
   init();
 }
@@ -279,7 +279,8 @@ std::size_t Runtime::full_rows_bytes(int n) const {
                                 std::to_string(options_.max_ctx) + "]");
   std::size_t row_sum = 0;
   for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) row_sum += state_.full_row_bytes[fi];
-  return 2 * row_sum * std::size_t(n);
+  const std::size_t rows = state_.kv_sidecar ? std::size_t((n + 15) / 16) * 16 : std::size_t(n);
+  return 2 * row_sum * rows;
 }
 
 void Runtime::save_full_rows(void* dst, int n) {

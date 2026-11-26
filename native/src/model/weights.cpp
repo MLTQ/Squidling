@@ -11,6 +11,7 @@
 #include "core/device.h"
 #include "core/safetensors.h"
 #include "kernels/dense/dense.h"
+#include "model/model_kernels.h"
 
 #include <nlohmann/json.hpp>
 
@@ -166,7 +167,7 @@ Dense row_view(const Dense& d, int begin, int end) {
   return v;
 }
 
-Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
+Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, bool requant_mxfp8_to_nvfp4 = false) {
   const SafetensorsModel& m = ld.model();
   const std::string p = "model.llm.layers." + std::to_string(l) + ".";
   Layer layer;
@@ -292,26 +293,50 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
     layer.mlp_gate_gain = at(layer.mlp1_gate_gain, 0, DType::FP32, H, GATE_RANK);
   }
 
-  // routed experts in checkpoint encoding
+  // routed experts in checkpoint encoding (optionally requantizing MXFP8 L20..23 -> NVFP4 on load)
   const std::string e = p + "mlp.experts.";
   Experts& ex = layer.experts;
-  ex.fmt = fmt;
-  ex.w13 = ld.raw(e + "w13_weight");
-  ex.w13_scale = ld.raw(e + "w13_weight_scale");
-  ex.w2 = ld.raw(e + "w2_weight");
-  ex.w2_scale = ld.raw(e + "w2_weight_scale");
   const bool nv = fmt == ExpertFormat::NVFP4;
   const std::string want_codes = nv ? "U8" : "F8_E4M3", want_scales = nv ? "F8_E4M3" : "U8";
   if (m.at(e + "w13_weight")->dtype != want_codes || m.at(e + "w13_weight_scale")->dtype != want_scales ||
       m.at(e + "w2_weight")->dtype != want_codes || m.at(e + "w2_weight_scale")->dtype != want_scales)
     throw std::runtime_error("weights: layer " + std::to_string(l) + " experts do not match their format");
-  if (nv) {
-    for (const char* w : {"w13", "w2"}) {
-      const std::vector<float> amax = host_f32(m, e + w + "_weight_amax");
-      const std::vector<float> den = host_f32(m, e + w + "_weight_outer_scale_denominator");
-      std::vector<float> f(EXPERTS);
-      for (int i = 0; i < EXPERTS; ++i) f[i] = amax[i] / den[den.size() == 1 ? 0 : i];  // FP32 division
-      (std::string(w) == "w13" ? ex.w13_factor : ex.w2_factor) = ld.upload_f32(f, {EXPERTS});
+
+  if (!nv && requant_mxfp8_to_nvfp4) {
+    // Load MXFP8 into temporary buffers, requantize to NVFP4 on GPU, and release temporaries immediately.
+    auto convert_mat = [&](const std::string& wname, int R_ex, int K_ex, Tensor& dst_w, Tensor& dst_s, Tensor& dst_f) {
+      const SafetensorsRef rw = m.at(e + wname + "_weight");
+      const SafetensorsRef rs = m.at(e + wname + "_weight_scale");
+      DeviceBuffer tmp_w(rw->bytes), tmp_s(rs->bytes);
+      ld.queue(e + wname + "_weight", tmp_w.p);
+      ld.queue(e + wname + "_weight_scale", tmp_s.p);
+      ld.flush();
+      void* nw = ld.alloc(std::size_t(EXPERTS) * R_ex * (K_ex / 2));
+      void* ns = ld.alloc(std::size_t(EXPERTS) * R_ex * (K_ex / 16));
+      float* nf = static_cast<float*>(ld.alloc(std::size_t(EXPERTS) * sizeof(float)));
+      mxfp8_to_nvfp4(tmp_w.p, tmp_s.p, EXPERTS, R_ex, K_ex, nw, ns, nf, ld.stream());
+      CUDA_CHECK(cudaStreamSynchronize(ld.stream()));
+      dst_w = rm(nw, DType::U8, {EXPERTS, R_ex, K_ex / 2});
+      dst_s = rm(ns, DType::FP8_E4M3FN, {EXPERTS, R_ex, K_ex / 16});
+      dst_f = rm(nf, DType::FP32, {EXPERTS});
+    };
+    ex.fmt = ExpertFormat::NVFP4;
+    convert_mat("w13", 2 * INTER, HIDDEN, ex.w13, ex.w13_scale, ex.w13_factor);
+    convert_mat("w2", HIDDEN, INTER, ex.w2, ex.w2_scale, ex.w2_factor);
+  } else {
+    ex.fmt = fmt;
+    ex.w13 = ld.raw(e + "w13_weight");
+    ex.w13_scale = ld.raw(e + "w13_weight_scale");
+    ex.w2 = ld.raw(e + "w2_weight");
+    ex.w2_scale = ld.raw(e + "w2_weight_scale");
+    if (nv) {
+      for (const char* w : {"w13", "w2"}) {
+        const std::vector<float> amax = host_f32(m, e + w + "_weight_amax");
+        const std::vector<float> den = host_f32(m, e + w + "_weight_outer_scale_denominator");
+        std::vector<float> f(EXPERTS);
+        for (int i = 0; i < EXPERTS; ++i) f[i] = amax[i] / den[den.size() == 1 ? 0 : i];  // FP32 division
+        (std::string(w) == "w13" ? ex.w13_factor : ex.w2_factor) = ld.upload_f32(f, {EXPERTS});
+      }
     }
   }
 
@@ -332,7 +357,7 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
 
 }  // namespace
 
-Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t stream) {
+Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t stream, bool embed_cpu, int experts_fp4) {
   const SafetensorsModel m(model_dir);
   DeviceUploader up;
   Weights w;
@@ -341,7 +366,15 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
   w.storage.reserve(4096);
   Loader ld(m, up, stream, w.storage);
   const int H = HIDDEN;
-  for (int l = 0; l < LAYERS; ++l) w.layers.push_back(load_layer_into(ld, l, w.expert_formats[l], dense_fp8));
+  int converted = 0;
+  for (int l = 0; l < LAYERS; ++l) {
+    const bool requant = (w.expert_formats[l] == ExpertFormat::MXFP8) && (converted < experts_fp4);
+    w.layers.push_back(load_layer_into(ld, l, w.expert_formats[l], dense_fp8, requant));
+    if (requant) {
+      w.expert_formats[l] = ExpertFormat::NVFP4;
+      ++converted;
+    }
+  }
 
   // message_queries [12, 4, H] = cat([queries[:, :1], kv_queries, queries[:, 1:]], dim=1) with queries and
   // kv_queries [24, H] unflattened to [12, 2, H]
@@ -357,8 +390,18 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
     }
     w.message_queries = ld.upload_f32(mq, {n, 4, H});
   }
-  w.embed = ld.raw("model.llm.embed.weight");
-  if (w.embed.dtype != DType::BF16) throw std::runtime_error("weights: embed must be BF16");
+  if (embed_cpu) {
+    const SafetensorsRef ref = m.at("model.llm.embed.weight");
+    if (ref->dtype != "BF16") throw std::runtime_error("weights: embed must be BF16");
+    w.embed_host = HostRegion(ref->bytes);
+    ref.file->read(*ref.tensor, w.embed_host.data());
+    if (!w.embed_host.register_with_cuda())
+      throw std::runtime_error("weights: failed to register embed.weight in pinned host memory");
+    w.embed = ref->view(w.embed_host.device_ptr());
+  } else {
+    w.embed = ld.raw("model.llm.embed.weight");
+    if (w.embed.dtype != DType::BF16) throw std::runtime_error("weights: embed must be BF16");
+  }
   w.embed_norm = ld.f32("model.llm.embed_norm.weight", {H});
   w.final_query = ld.f32("model.llm.attn_res.output_query", {1, H});
   w.final_norm = ld.f32("model.llm.norm.weight", {H});
