@@ -118,6 +118,7 @@ __device__ __forceinline__ void unpack8_f32(std::uint32_t a_code32, float a_eff_
     }
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint4 unpack8_bf16(std::uint32_t a_code32, float a_eff_scale, std::uint16_t d_code16,
                                               float d_scale, float tq4_lut) {
     float f[8];
@@ -133,6 +134,7 @@ __device__ __forceinline__ uint4 unpack8_bf16(std::uint32_t a_code32, float a_ef
     o.w = *reinterpret_cast<const std::uint32_t*>(&b3);
     return o;
 }
+#endif
 
 __device__ __forceinline__ uint4 unpack8_half(std::uint32_t a_code32, float a_eff_scale, std::uint16_t d_code16,
                                               float d_scale, float tq4_lut) {

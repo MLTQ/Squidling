@@ -13,7 +13,12 @@
 #include <array>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <vector>
+
+namespace ingine::kernels::sidecar {
+class Sidecar;
+}
 
 namespace ingine::model {
 
@@ -233,6 +238,8 @@ struct State {
   bool kv_fp8 = false;
   bool kv_tq4 = false;
   bool kv_loopdelta = false;
+  bool kv_sidecar = false;
+  std::shared_ptr<kernels::sidecar::Sidecar> sidecar;  // non-null when kv_sidecar=true (full KV lives on secondary GPU)
   std::array<std::size_t, NUM_FULL_VISITS> full_off{};        // byte offset of visit fi inside k_full / v_full
   std::array<std::size_t, NUM_FULL_VISITS> full_row_bytes{};  // bytes per token row for visit fi
   Tensor k_ring, v_ring;      // bf16 [40, 1024, 8, 128] (sliding visits, RING_INDEX)

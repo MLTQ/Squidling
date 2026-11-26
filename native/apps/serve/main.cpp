@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
   std::string model_dir, host = "127.0.0.1", ablation, backend = "fast", model_id, log_level = "INFO";
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false,
-       spec = false, no_vision = false;
+       kv_sidecar = false, spec = false, no_vision = false;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   double spec_threshold = 0.8, fake_delay = 0.02;
   // sampling defaults; negative: from generation_config.json
@@ -93,6 +93,9 @@ int main(int argc, char** argv) {
           &kv_tq4);
   ap.flag("--kv-loopdelta", "LoopDelta-TQ: 4-bit anchors + 2-bit cross-pass deltas (6.38 KiB/token; 1.59 GiB @ 256K)",
           &kv_loopdelta);
+  ap.flag("--kv-sidecar",
+          "Host full-attention KV caches on a secondary GPU via split-attention coprocessor (0 B full KV on primary)",
+          &kv_sidecar);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
   ap.option("--park-mb", "",
@@ -152,6 +155,7 @@ int main(int argc, char** argv) {
       options.kv_fp8 = kv_fp8;
       options.kv_tq4 = kv_tq4;
       options.kv_loopdelta = kv_loopdelta;
+      options.kv_sidecar = kv_sidecar;
       options.spec = spec;
       options.spec_threshold = float(spec_threshold);
       options.park_mb = park_mb;

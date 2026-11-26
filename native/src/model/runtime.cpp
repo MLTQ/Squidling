@@ -4,6 +4,7 @@
 #include "model/runtime.h"
 
 #include "core/device.h"
+#include "kernels/sidecar/sidecar.h"
 
 #include <algorithm>
 #include <array>
@@ -63,6 +64,7 @@ void GraphExec::launch(cudaStream_t stream) const {
 
 Runtime::Runtime(const RuntimeOptions& options) : options_(options) {
   if (options.max_ctx < 16) throw std::invalid_argument("max_ctx must be at least 16");
+  if (options.kv_sidecar) kernels::sidecar::select_primary_device();
   CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
   weights_ = load_weights(options.model_dir, options.dense_fp8, stream_);
   ablation_ = load_ablation(options.ablation);
@@ -78,7 +80,18 @@ Runtime::Runtime(const RuntimeOptions& options, Weights weights, Ablation ablati
 
 void Runtime::init() {
   const RuntimeOptions& options = options_;
-  state_ = make_state(options.max_ctx, options.kv_fp8, options.kv_tq4, options.kv_loopdelta);
+  state_ = make_state(options.max_ctx, options.kv_fp8, options.kv_tq4, options.kv_loopdelta, options.kv_sidecar);
+  if (options.kv_sidecar) {
+    int pri_dev = 0;
+    CUDA_CHECK(cudaGetDevice(&pri_dev));
+    std::array<const float*, NUM_FULL_VISITS> rel_proj{};
+    for (int v = 0; v < NUM_VISITS; ++v) {
+      const int fi = FULL_INDEX[v];
+      if (fi >= 0) rel_proj[fi] = ptr<float>(weights_.layers[VISITS[v].layer].rel_proj);
+    }
+    state_.sidecar = std::make_shared<kernels::sidecar::Sidecar>(pri_dev, options.max_ctx, options.prefill_chunk,
+                                                                 state_.kv_loopdelta, rel_proj, stream_);
+  }
   decoder_ = std::make_unique<Decoder>(weights_, ablation_, state_, true);
   pos_ = DeviceBuffer(sizeof(std::int64_t));
   pos_.fill(0);
@@ -271,6 +284,10 @@ std::size_t Runtime::full_rows_bytes(int n) const {
 
 void Runtime::save_full_rows(void* dst, int n) {
   if (n == 0) return;
+  if (state_.sidecar) {
+    state_.sidecar->save_full_rows(dst, n, stream_);
+    return;
+  }
   char* p = static_cast<char*>(dst);
   for (const Tensor* t : {&state_.k_full, &state_.v_full}) {
     for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
@@ -284,6 +301,10 @@ void Runtime::save_full_rows(void* dst, int n) {
 
 void Runtime::restore_full_rows(const void* src, int n) {
   if (n == 0) return;
+  if (state_.sidecar) {
+    state_.sidecar->restore_full_rows(src, n, stream_);
+    return;
+  }
   const char* p = static_cast<const char*>(src);
   for (const Tensor* t : {&state_.k_full, &state_.v_full}) {
     for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {

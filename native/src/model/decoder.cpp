@@ -7,6 +7,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
+#include "kernels/sidecar/sidecar.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -168,51 +169,67 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     dense::proj(bf16m(b.xin), m, matrix(layer.wproj), static_cast<const int*>(seg.p), num_segs(layer.full),
                 f32m(proj_out), pdl, stream);
     // b.hist_k/hist_v[v] (K and V segments of proj_out) are copied by the MLP-side mix below
-    attn::DecodeArgs a;
-    a.proj = f32p(proj_out);
-    a.M = m;
-    a.q_scale = f32p(layer.q_scale);
-    a.r_scale = f32p(layer.r_scale);
-    a.rel_proj = f32p(layer.rel_proj);
-    a.conv_k_state = st.conv_k_at(v);
-    a.conv_v_state = st.conv_v_at(v);
-    a.pos = pos;
-    a.workspace = attn_ws_.p;
-    a.workspace_size = attn_ws_.bytes;
-    a.out = bf16m(b.attn_out);
-    if (layer.full) {
-      const int fi = FULL_INDEX[v];
-      const int anc = st.kv_loopdelta ? FULL_ANCHOR[fi] : -1;
-      a.k_conv = f32p(layer.k_static);
-      a.v_conv = f32p(layer.v_static);
-      a.k_cache = st.k_full_at(fi).data;
-      a.v_cache = st.v_full_at(fi).data;
-      a.k_anchor = anc >= 0 ? st.k_full_at(anc).data : nullptr;
-      a.v_anchor = anc >= 0 ? st.v_full_at(anc).data : nullptr;
-      a.cache_fp8 = st.kv_fp8;
-      a.cache_tq4 = st.kv_tq4 || (st.kv_loopdelta && anc < 0);
-      a.cache_ld2 = st.kv_loopdelta && anc >= 0;
-      a.cache_rows = st.max_ctx;
-      a.kpos = nullptr;
-      a.window = 0;
-      a.log_scaling = true;
+    if (layer.full && st.sidecar) {
+      kernels::sidecar::DecodeArgs sa;
+      sa.proj = f32p(proj_out);
+      sa.M = m;
+      sa.full_visit = FULL_INDEX[v];
+      sa.q_scale = f32p(layer.q_scale);
+      sa.r_scale = f32p(layer.r_scale);
+      sa.k_conv = f32p(layer.k_static);
+      sa.v_conv = f32p(layer.v_static);
+      sa.conv_k_state = st.conv_k_at(v);
+      sa.conv_v_state = st.conv_v_at(v);
+      sa.pos = pos;
+      sa.out = bf16m(b.attn_out);
+      st.sidecar->decode(sa, stream);
     } else {
-      const int ri = RING_INDEX[v];
-      a.k_conv = f32p(layer.k_conv);
-      a.v_conv = f32p(layer.v_conv);
-      a.k_cache = st.k_ring_at(ri).data;
-      a.v_cache = st.v_ring_at(ri).data;
-      a.k_anchor = nullptr;
-      a.v_anchor = nullptr;
-      a.cache_fp8 = false;
-      a.cache_tq4 = false;
-      a.cache_ld2 = false;
-      a.cache_rows = WINDOW;
-      a.kpos = st.ring_pos_at(ri);
-      a.window = WINDOW;
-      a.log_scaling = false;
+      attn::DecodeArgs a;
+      a.proj = f32p(proj_out);
+      a.M = m;
+      a.q_scale = f32p(layer.q_scale);
+      a.r_scale = f32p(layer.r_scale);
+      a.rel_proj = f32p(layer.rel_proj);
+      a.conv_k_state = st.conv_k_at(v);
+      a.conv_v_state = st.conv_v_at(v);
+      a.pos = pos;
+      a.workspace = attn_ws_.p;
+      a.workspace_size = attn_ws_.bytes;
+      a.out = bf16m(b.attn_out);
+      if (layer.full) {
+        const int fi = FULL_INDEX[v];
+        const int anc = st.kv_loopdelta ? FULL_ANCHOR[fi] : -1;
+        a.k_conv = f32p(layer.k_static);
+        a.v_conv = f32p(layer.v_static);
+        a.k_cache = st.k_full_at(fi).data;
+        a.v_cache = st.v_full_at(fi).data;
+        a.k_anchor = anc >= 0 ? st.k_full_at(anc).data : nullptr;
+        a.v_anchor = anc >= 0 ? st.v_full_at(anc).data : nullptr;
+        a.cache_fp8 = st.kv_fp8;
+        a.cache_tq4 = st.kv_tq4 || (st.kv_loopdelta && anc < 0);
+        a.cache_ld2 = st.kv_loopdelta && anc >= 0;
+        a.cache_rows = st.max_ctx;
+        a.kpos = nullptr;
+        a.window = 0;
+        a.log_scaling = true;
+      } else {
+        const int ri = RING_INDEX[v];
+        a.k_conv = f32p(layer.k_conv);
+        a.v_conv = f32p(layer.v_conv);
+        a.k_cache = st.k_ring_at(ri).data;
+        a.v_cache = st.v_ring_at(ri).data;
+        a.k_anchor = nullptr;
+        a.v_anchor = nullptr;
+        a.cache_fp8 = false;
+        a.cache_tq4 = false;
+        a.cache_ld2 = false;
+        a.cache_rows = WINDOW;
+        a.kpos = st.ring_pos_at(ri);
+        a.window = WINDOW;
+        a.log_scaling = false;
+      }
+      attn::attn_decode(a, stream);
     }
-    attn::attn_decode(a, stream);
     dense::proj_conv(bf16m(b.attn_out), m, matrix(layer.wo), f32p(layer.attn_conv), st.conv_attn_at(v), f32m(b.y),
                      history ? f32m(b.hist_attn) + std::size_t(v) * m * H : nullptr, pdl, stream);
     // ---- MLP read: this visit's attention write, ablated, on top of hid (or a fresh block)

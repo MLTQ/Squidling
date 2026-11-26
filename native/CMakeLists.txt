@@ -71,7 +71,7 @@ endfunction()
 ingine_add_component(src/text)
 ingine_add_component(src/image)
 
-set(INGINE_KERNEL_AREAS common dense moe attn head prefill draft vision)
+set(INGINE_KERNEL_AREAS common dense moe attn head prefill draft vision sidecar)
 foreach(area ${INGINE_KERNEL_AREAS})
   ingine_add_component(src/kernels/${area})
 endforeach()

@@ -227,6 +227,7 @@ __device__ __forceinline__ void unpack8_unit(std::uint32_t code32, float lut, fl
     for (int e = 0; e < 8; ++e) f[e] = centroid(lut, (code32 >> (4 * e)) & 0xfu);
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 // ---- Unpack 8 nibbles * scale -> 8 BF16 (uint4) ----
 __device__ __forceinline__ uint4 unpack8_bf16(std::uint32_t code32, float lut, float sc) {
     float f[8];
@@ -242,6 +243,7 @@ __device__ __forceinline__ uint4 unpack8_bf16(std::uint32_t code32, float lut, f
     o.w = *reinterpret_cast<const std::uint32_t*>(&b3);
     return o;
 }
+#endif
 
 // ---- Unpack 8 nibbles * scale -> 8 FP16 (uint4) ----
 __device__ __forceinline__ uint4 unpack8_half(std::uint32_t code32, float lut, float sc) {

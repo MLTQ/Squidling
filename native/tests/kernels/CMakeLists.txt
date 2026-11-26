@@ -8,3 +8,5 @@ ingine_add_test(NAME kernels_bitlock SOURCES test_bitlock.cpp
   LIBS ingine_kernels_dense ingine_kernels_moe ingine_kernels_attn GPU TIMEOUT 600)
 ingine_add_test(NAME kernels_tq4 SOURCES test_tq4.cpp
   LIBS ingine_kernels_attn ingine_kernels_prefill GPU ORACLE TIMEOUT 600)
+ingine_add_test(NAME kernels_sidecar SOURCES test_sidecar.cpp
+  LIBS ingine_kernels_sidecar GPU TIMEOUT 600)

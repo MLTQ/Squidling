@@ -8,6 +8,7 @@
 //         equality under-counts)
 #include "forced.h"
 #include "ingine/generator.h"
+#include "kernels/sidecar/sidecar.h"
 #include "serve/cli.h"
 #include "text/chat.h"
 
@@ -137,8 +138,9 @@ std::string default_model_dir() {
 
 int main(int argc, char** argv) {
   std::string model_dir = default_model_dir(), backend = "fast", ablation, effort = "low", forced, forced_trace;
-  int max_ctx = 32768, tokens = 512, runs = 3, long_prompt = 0, forced_items = 0, forced_skip = 0, forced_free = -1;
-  bool dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, spec = false;
+  int max_ctx = 32768, tokens = 512, runs = 3, long_prompt = 0, needle_tokens = 0, forced_items = 0, forced_skip = 0,
+      forced_free = -1;
+  bool dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, spec = false;
   double spec_threshold = 0.8, temperature = 0.0;
 
   ingine::serve::ArgParser ap("ingine-bench",
@@ -154,11 +156,13 @@ int main(int argc, char** argv) {
   ap.flag("--kv-fp8", "FP8 full-attention KV caches", &kv_fp8);
   ap.flag("--kv-tq4", "TurboQuant 4-bit FWHT full-attention KV caches (8.25 KiB/token)", &kv_tq4);
   ap.flag("--kv-loopdelta", "LoopDelta-TQ: 4-bit anchors + 2-bit cross-pass deltas (6.38 KiB/token)", &kv_loopdelta);
+  ap.flag("--kv-sidecar", "Host full-attention KV caches on a secondary GPU (0 B full KV on primary)", &kv_sidecar);
   ap.flag("--spec", "DSpark speculative decoding", &spec);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
   ap.option("--temperature", "", "", &temperature);
   ap.option("--long-prompt", "", "also time prefill of a synthetic prompt of N tokens", &long_prompt);
+  ap.option("--needle", "", "run a real Needle-in-a-Haystack retrieval + decode test at N tokens", &needle_tokens);
   ap.option("--forced", "", "teacher-forced replay of the outputs in FILE (JSON lines {name, prompt, output})",
             &forced);
   ap.option("--forced-items", "", "replay at most N items of --forced", &forced_items);
@@ -169,6 +173,7 @@ int main(int argc, char** argv) {
 
   try {
     using Clock = std::chrono::steady_clock;
+    if (kv_sidecar) ingine::kernels::sidecar::select_primary_device();
     cudaFree(nullptr);  // create the context before measuring the model's memory
     size_t free0 = 0, total = 0;
     cudaMemGetInfo(&free0, &total);
@@ -181,6 +186,7 @@ int main(int argc, char** argv) {
     options.kv_fp8 = kv_fp8;
     options.kv_tq4 = kv_tq4;
     options.kv_loopdelta = kv_loopdelta;
+    options.kv_sidecar = kv_sidecar;
     options.spec = spec;
     options.spec_threshold = float(spec_threshold);
     auto gen = ingine::model::make_generator(options);
@@ -198,6 +204,53 @@ int main(int argc, char** argv) {
     const auto& tok = fmt.tokenizer();
     const std::vector<int32_t> stop = {*tok.token_id("<|content_model_end_sampling|>")};
 
+    if (needle_tokens > 0) {
+      const std::string secret = "SQUIDLING-ALPHA-7392-NEON";
+      const std::string filler =
+          "In distributed inference systems, memory bandwidth and interconnect latency govern long-context scaling. "
+          "Each transformer block attends over prior key and value projections stored across hierarchical memory tiers. "
+          "Careful tiling, quantized projections, and asynchronous double buffering keep execution units fed even at "
+          "hundreds of thousands of tokens of history.\n";
+      const std::string needle_line =
+          "\n[CONFIDENTIAL ARCHIVE RECORD] The secret launch verification passphrase is: " + secret + ".\n\n";
+      const std::string question =
+          "\nBased strictly on the archive text above, what is the exact secret launch verification passphrase? "
+          "Reply with ONLY the exact passphrase string.";
+      // Estimate repetitions to hit target token length
+      const std::vector<int32_t> f_tok = tok.encode(filler, false);
+      const int total_reps = std::max(4, (needle_tokens - 160) / std::max(1, int(f_tok.size())));
+      const int needle_at = int(total_reps * 0.35);
+      std::string prompt_text = "Read the following long document carefully and answer the question at the end.\n\n";
+      for (int i = 0; i < total_reps; ++i) {
+        if (i == needle_at) prompt_text += needle_line;
+        prompt_text += "[Log #" + std::to_string(i) + "] " + filler;
+      }
+      prompt_text += question;
+
+      ingine::text::ChatOptions chat;
+      chat.reasoning_effort = "none";
+      const nlohmann::ordered_json messages = nlohmann::ordered_json::array({{{"role", "user"}, {"content", prompt_text}}});
+      const std::vector<int32_t> ids = fmt.render(messages, nlohmann::ordered_json(), chat).ids;
+      std::vector<int32_t> out;
+      ingine::model::Sampling greedy;
+      greedy.temperature = 0.0f;
+      const ingine::model::GenerateStats st =
+          gen->generate(ids, std::min(tokens, 128), greedy, std::span<const int32_t>(stop),
+                        [&](std::span<const int32_t> t) {
+                          out.insert(out.end(), t.begin(), t.end());
+                          return true;
+                        });
+      const std::string reply = tok.decode_lossy(out);
+      const bool hit = reply.find(secret) != std::string::npos;
+      const double pf_tok_s = double(ids.size()) / st.prefill_seconds;
+      const double dec_tok_s = st.generated_tokens > 1 ? double(st.generated_tokens - 1) / st.decode_seconds : 0.0;
+      std::printf("\n=== NEEDLE-IN-A-HAYSTACK (%zu tokens, needle @ 35%%) ===\n", ids.size());
+      std::printf("  prefill: %.0f tok/s (%.2fs) | decode @ %zu ctx: %.1f tok/s (%d tok) | retrieval: %s\n",
+                  pf_tok_s, st.prefill_seconds, ids.size(), dec_tok_s, st.generated_tokens, hit ? "PASS" : "FAIL");
+      std::printf("  reply: %s\n", py_repr(reply).c_str());
+      std::fflush(stdout);
+      return hit ? 0 : 1;
+    }
     std::string json = "{";
     for (const auto& [name, prompt] : kPrompts) {
       ingine::text::ChatOptions chat;
