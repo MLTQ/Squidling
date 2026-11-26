@@ -1,348 +1,137 @@
-# Inkling-2-Mini abliterated: ingine
+# Squidling
 
-An abliterated [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) served
-by **ingine**, a custom CUDA inference engine for one RTX 5090. It answers harmful test prompts instead of refusing
-them, directly and after reasoning (refusal phrases in 1 of 104 and 3 of 48 answers, the 3 followed by the requested
-text), and stays close to the original elsewhere (KL divergence 0.014 on harmless answers). ingine
-generates 490-560 tokens/s, reads prompts at 6,200-10,900 tokens/s, takes images as well as text and serves
-262,144 tokens of context through an OpenAI-compatible API.
+**Ultra-fast RTX 4090 (`sm_89`) CUDA inference engine for Inkling-2-Mini — with TurboQuant-4 (`--kv-tq4`), our novel `LoopDelta-TQ` (`--kv-loopdelta`) 3-bit looped KV cache compression, and a multi-GPU Split-Attention Sidecar (`--kv-sidecar`) unlocking 1,048,576-token (1M) context across an RTX 4090 + RTX 2070 SUPER with zero P2P.**
 
-The installer sets everything up and downloads the ready-to-run model from Hugging Face,
-[satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine)
-(20.2 GB, pinned to one revision and checked file by file).
+Forked from and built on top of [satellitedown/inkling-2-mini-abliterated-ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) (which originally required a 32 GB RTX 5090 / `sm_120a`). `sm_120a` support is preserved alongside full Ada Lovelace (`sm_89`) and Turing (`sm_75` sidecar) support.
 
-## Run
+---
 
-You need **Linux x86_64, an NVIDIA GPU with compute capability 12.0 and at least 32 GB of memory (RTX 5090), an
-NVIDIA driver for CUDA 13 (580 or newer), a C++20 compiler (GCC 12 to 16; the menu offers to install one), and
-about 24 GB of free disk** (20.2 GB of model files; the private CUDA toolkit, the build tools and the build take
-about 1.2 GB, uv's download cache about 1 GB more). The RTX PRO 6000, 5000 and 4500 Blackwell cards are also
-compute capability 12.0 but untested. Other GPUs are not supported: the kernels are built for `sm_120a` and decode
-the routed experts with Blackwell's FP4 conversion instructions. The installer does not install or change GPU
-drivers. The server is a C++/CUDA program: it needs no Python or PyTorch to run.
+## Highlights
 
-Install with one command. It clones this repository to `~/inkling-2-mini-abliterated-ingine` and opens its menu:
+| Mode | Full-KV Footprint | Context on 24 GB 4090 (+ 8 GB 2070S) | `ingine-validate` vs BF16 Goldens | Measured Decode Speed (`--spec`) |
+|---|---:|---:|---|---|
+| **Upstream FP8 (`--kv-fp8`)** | 16.00 KiB/tok | ~16K–32K (single 4090) | 97.9% top-1, KL `2.91e-3` | — |
+| **TurboQuant-4 (`--kv-tq4`)** | **8.25 KiB/tok** (3.88× vs BF16) | up to **256K–384K** (single 4090) | **PASS** — 96.2% top-1, KL `5.63e-3` | **271.1 tok/s** chat, **7,808 tok/s** 16K prefill |
+| **LoopDelta-TQ (`--kv-loopdelta`)** | **6.375 KiB/tok** (5.02× vs BF16) | up to **384K–512K** (single 4090) | **PASS** — 96.2% top-1, KL `6.70e-3` | **273.7 tok/s** chat, **310.4 tok/s** code, **7,854 tok/s** 16K prefill |
+| **LoopDelta-TQ + Sidecar (`--kv-loopdelta --kv-sidecar`)** | **0.00 GiB on 4090** / **6.38 GiB on 2070S** | **1,048,576 tokens (1M)** *(even with ~3.3 GiB desktop VRAM used on 4090)* | **PASS** — **97.7% top-1**, KL `5.94e-3` | **225.2 tok/s** chat, **132.2 tok/s @ 70.6K ctx** (Needle PASS!) |
 
+---
+
+## Architecture & Innovations
+
+### 1. RTX 4090 (`sm_89`) Port
+Preserves `sm_120a` (Blackwell) builds while adding full Ada Lovelace (`sm_89`) support:
+- **NVFP4 expert unpack** ([moe.cu](native/src/kernels/moe/moe.cu)): Bit-exact register-only `PRMT` (`__byte_perm`) E2M1 → FP16x2 decoder replacing Blackwell's `cvt.rn.f16x2.e2m1x2`.
+- **FP8 → BF16** ([gemv.cu](native/src/kernels/dense/gemv.cu), [draft_device.cuh](native/src/kernels/draft/draft_device.cuh)): Lossless Ada-native `cvt.rn.f16x2.e4m3x2` → `bf16x2`.
+- **Thread-block clusters & DSMEM** ([router.cu](native/src/kernels/dense/router.cu), [gates.cu](native/src/kernels/dense/gates.cu), [attn.cu](native/src/kernels/attn/attn.cu)): Replaced Hopper/Blackwell cluster DSMEM with monotonic GPU-scope L2 barriers (`atom.release.gpu` / `ld.acquire.gpu`).
+- **PDL** ([pdl.cuh](native/src/core/pdl.cuh)): Compiled out cleanly when `__CUDA_ARCH__ < 900`.
+- **Verification:** All 20 runnable unit/FP64-oracle/CUDA-graph/spec/prefill/vision tests pass on RTX 4090.
+
+### 2. TurboQuant-4 (`--kv-tq4`) — Zero-Loop-Transform FWHT + Lloyd-Max
+Implemented in [tq4.cuh](native/src/kernels/common/tq4.cuh), [attn.cu](native/src/kernels/attn/attn.cu), and [prefill/{rows,attention}.cu](native/src/kernels/prefill/attention.cu):
+- Self-contained 16-byte-aligned **528 B/token** rows (`8 heads × 64 B` 4-bit Lloyd-Max codes in signed-FWHT space + `8 × 2 B` FP16 RMS scales) = **8.25 KiB/token** across all 8 full-attention visits.
+- Because the 128-dim signed Walsh–Hadamard transform $R = H D$ is orthogonal ($R^T R = I$), `Q` is rotated **once** before the key loop, attention runs entirely in rotated space via a **1-cycle warp-shuffle register LUT** (`__shfl_sync(..., 16)`), and `O` is inverse-rotated **once** after accumulation — zero transforms in the long-context inner loop.
+- **1.57×–1.75× faster than FP8** on `M=1` long-context full attention (`256K M=1`: `621.1 µs` FP8 → **`355.2 µs`** TQ4 on RTX 4090).
+
+### 3. LoopDelta-TQ (`--kv-loopdelta`) — Novel 3-Bit Looped-Transformer KV Compression
+Implemented in [loopdelta.cuh](native/src/kernels/common/loopdelta.cuh):
+- **Key observation:** Inkling-2-Mini loops full-attention layers 11 and 17 three times (6 of its 8 full-attention KV caches). Probing real activations across 2,100 tokens (`ingine-validate --probe-loop-delta`) revealed **+0.86 to +0.94** cross-pass Key cosine similarity (**+6.0 to +9.2 dB** prediction gain!).
+- **Closed-loop rotated delta coding:**
+  - Anchor visits (`L5, L11-p0, L17-p0, L23`) store 4-bit TQ4 (`528 B/row`).
+  - Delta visits (`L11-p1/p2, L17-p1/p2`) predict directly from their **already-quantized** pass-0 TQ4 anchor in signed-FWHT space:
+    $$\hat{y}_p = \alpha \cdot \hat{y}_{\text{anchor}} + s_\Delta \cdot c_{\text{2-bit}}$$
+    storing packed 2-bit Lloyd-Max codes + `__half2(alpha, delta_scale)` in **288 B/row**, cancelling anchor quantization error inside the residual.
+- **Footprint:** **6.375 KiB/token** (3.0 bits/elem average) — **1.59 GiB @ 256K**, **3.19 GiB @ 512K**, **6.38 GiB @ 1,048,576 (1M) tokens**.
+- **Accuracy:** All 40 FP64 oracle tests pass (`out-of-tol=0`); real-model `ingine-validate --kv-loopdelta` passes with **96.2% top-1** and `6.70e-3` mean KL.
+
+### 4. Multi-GPU Split-Attention Sidecar (`--kv-sidecar`) — 1M Context Over Consumer PCIe
+Implemented in [sidecar.h](native/src/kernels/sidecar/sidecar.h) and [sidecar.cu](native/src/kernels/sidecar/sidecar.cu) (compiled for `sm_75;89`):
+- **Why naive offload fails:** On consumer dual-GPU boards without PCIe P2P (`PHB`, P2P=0), bulk streaming KV caches between an RTX 2070 SUPER and RTX 4090 hits only **1.53 GB/s** (`~1,450 ms/step` at 256K — unusable; see [tools/bench_sidecar.cu](tools/bench_sidecar.cu)).
+- **Split-Attention Coprocessor over a Zero-Copy PCIe Atomic Doorbell:**
+  - All 8 full-attention KV caches live **100% on the secondary GPU** (0 bytes on the 4090).
+  - Each full-attention decode visit launches **one single 4090 kernel** that writes ~21 KiB of rotated `Q/rel/new K,V` to mapped pinned host memory, rings a `.sys`-scope PCIe atomic doorbell (`st.release.sys` / `ld.acquire.sys`) to a dedicated worker thread pinned to the secondary GPU, executes double-buffered TQ4/LoopDelta-TQ FlashAttention locally in secondary VRAM, and reads back only the 12 KiB inverse-rotated output `O`.
+  - **Zero `cudaLaunchHostFunc`:** 100% compatible with CUDA Graphs and **`--spec` `cudaGraphCondTypeSwitch`** speculative decoding!
+  - **Prefill:** Runs **Turing/Ada Tensor Core (`wmma` FP16→FP32) FlashAttention** natively on the sidecar GPU.
+
+#### Measured Multi-GPU Benchmarks (RTX 4090 + RTX 2070 SUPER, LoopDelta-TQ, 1M Cache Allocated)
+
+- **Needle-in-a-Haystack (70,642 tokens, passphrase buried at 35% depth):**
+  - **Retrieval:** **PASS** (verbatim recovery of `SQUIDLING-ALPHA-7392-NEON`)
+  - **Decode speed at 70,642 context:** **132.2 tok/s** (`--spec`)
+- **8-visit sidecar decode scaling (`kernels_sidecar`, full 4090 doorbell → 2070S FlashAttention → 4090 epilogue):**
+
+| Context Length | 8-Visit Sidecar (`M=1`) | Est. E2E Plain (`M=1`) | 8-Visit Sidecar (`M=4`) | Est. E2E `--spec` (~3 tok/verify) |
+|---:|---:|---:|---:|---:|
+| 16K | 2.22 ms | ~78.6 tok/s | 8.47 ms | ~143.1 tok/s |
+| 64K | 5.79 ms | ~61.4 tok/s | 19.59 ms | ~93.5 tok/s *(132.2 tok/s measured @ 70.6K)* |
+| 128K | 10.07 ms | ~48.6 tok/s | 28.18 ms | ~73.7 tok/s |
+| 256K | 19.42 ms | ~33.4 tok/s | 51.99 ms | ~46.5 tok/s |
+| 512K | 38.11 ms | ~20.6 tok/s | 100.08 ms | ~26.6 tok/s |
+| **1,000,000 (1M)** | **72.61 ms** | **~12.0 tok/s** | **186.83 ms** | **~15.1 tok/s** |
+
+---
+
+## Quick Start
+
+### Requirements
+- Linux x86_64, NVIDIA driver for CUDA 13+, CUDA Toolkit 13.x (`nvcc`), CMake 3.28+, Ninja, GCC 12–16 (C++20).
+- **Primary GPU:** RTX 4090 (`sm_89`, 24 GB) or RTX 5090 (`sm_120a`, 32 GB).
+- **Optional Sidecar GPU (`--kv-sidecar`):** Any secondary CUDA GPU with `sm_75+` (tested on RTX 2070 SUPER 8 GB).
+- **Model weights:** Download [satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine) (~20.2 GB) into `models/Inkling-2-Mini/` (e.g., via `scripts/download_model.py`).
+
+### Build
 ```bash
-curl -fsSL https://raw.githubusercontent.com/satellitedown/inkling-2-mini-abliterated-ingine/main/get.sh | bash
+git clone https://github.com/MLTQ/Squidling
+cd Squidling/native
+cmake --preset dev          # defaults to CMAKE_CUDA_ARCHITECTURES=89 (pass -DCMAKE_CUDA_ARCHITECTURES=120a for 5090)
+cmake --build --preset dev
 ```
 
-Choose **1** to install (build tools, CUDA toolkit, build of the C++ engine and model download), then **5** to add
-the `ingine` command and `ingine start` to run the server. Run the same command again any time to get back to the
-menu.
-To install somewhere else, set the folder:
-`curl -fsSL https://raw.githubusercontent.com/satellitedown/inkling-2-mini-abliterated-ingine/main/get.sh | INGINE_DIR=/path/to/folder bash`.
+### Run Server (OpenAI-Compatible API)
 
-Or do the same by hand:
-
+**1M Context across RTX 4090 + secondary `sm_75+` GPU (`--kv-loopdelta --kv-sidecar`):**
 ```bash
-git clone https://github.com/satellitedown/inkling-2-mini-abliterated-ingine
-cd inkling-2-mini-abliterated-ingine
-bash setup.sh
+CUDA_DEVICE_ORDER=PCI_BUS_ID ./native/build/apps/serve/ingine-serve \
+  --model-dir models/Inkling-2-Mini \
+  --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \
+  --engine --dense-fp8 --kv-loopdelta --kv-sidecar --spec --max-ctx 1048576
 ```
 
-The menu:
-
-1. **Install everything:** check the GPU, driver, tools and disk space, install CMake, Ninja and a private CUDA
-   13.4 toolkit (with cuBLAS), build the C++ engine (`ingine-serve`, a few minutes) and download the model.
-2. **Download / resume model:** download the pinned model files, or resume an interrupted download, and verify them.
-3. **Start the server (foreground):** run `ingine serve` in this terminal; **Ctrl+C** stops it.
-4. **Update:** pull this repository and rerun the install steps (see below). `bash setup.sh --update` does the same
-   without the menu.
-5. **Install the `ingine` command:** link `~/.local/bin/ingine` to `scripts/ingine` (make sure `~/.local/bin` is on
-   your `PATH`).
-
-Choose **0** to exit. Every step can be repeated: an interrupted install continues with option 1, an interrupted
-download with option 2. `bash setup.sh --help` lists the options without installing anything.
-
-**Updating** (`ingine update`, menu option 4 or `bash setup.sh --update`) fast-forwards this repository from
-GitHub, then reruns the idempotent install steps: build tools, CUDA toolkit, an incremental rebuild of the engine,
-and the model check. The model is downloaded again only when the pinned revision in
-[runtime-manifest.json](runtime-manifest.json) changed; files that no longer match are moved aside to
-`models/Inkling-2-Mini.previous-<time>/`, never deleted. Delete that folder once the new version works. A running
-server keeps the old code until you restart it: `ingine stop && ingine start`. Installs from before the C++ engine
-kept a Python environment in `.venv/` and compiled kernels in `engine/`; the update leaves them in place and
-prints the command that deletes them (about 6 GB).
-
-Everything lives inside the install folder:
-
-| Path | Contents |
-|---|---|
-| `.tools/` | uv (when it was not installed already) and a small Python environment (`.tools/venv/`) with CMake, Ninja and `huggingface_hub`, used only by the installer |
-| `.cuda-toolkit/` | private CUDA 13.4 toolkit (nvcc, runtime, cuBLAS) used to build ingine; the server loads its CUDA libraries from here, and the system CUDA is not used or changed |
-| `native/build-install/` | the built server, `apps/serve/ingine-serve`, and its serving profile (`profile.env`, from [runtime-manifest.json](runtime-manifest.json)) |
-| `models/Inkling-2-Mini/` | the model from Hugging Face: Inkling-2-Mini's files and the abliteration file (set `INGINE_MODEL_DIR` to use a download elsewhere) |
-| `.run/` | pid file and server log, used only when there is no systemd user session (`ingine start` then runs the server with `nohup`) |
-
-Outside it the installer writes one driver setting, `~/.nv/nvidia-application-profiles-rc.d/50-ingine`: an NVIDIA
-application profile that lets `ingine-serve` use the GPU's top performance state (P0) instead of the lower one the
-driver holds CUDA programs at. On an RTX 5090 that raises the memory clock by 1.4% and decoding speed by about
-0.8%; outputs and idle power are unchanged. It needs driver 595 or newer;
-`INGINE_GPU_PROFILE=0 bash setup.sh --update` removes it.
-
-## Use
-
+**Single RTX 4090 (`--kv-loopdelta` or `--kv-tq4`):**
 ```bash
-ingine start      # start the server in the background (systemd user unit inkling-ingine), wait until it is ready
-ingine stop       # stop it and free the GPU
-ingine status     # unit state, health, served model, GPU memory; exit code 0 ready, 1 starting, 3 stopped
-ingine logs       # server log; ingine logs -f follows it
-ingine serve      # run in the foreground instead; extra arguments go to the server, e.g. --max-ctx 131072
-ingine update     # same as bash setup.sh --update
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 ./native/build/apps/serve/ingine-serve \
+  --model-dir models/Inkling-2-Mini \
+  --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \
+  --engine --dense-fp8 --kv-loopdelta --spec --max-ctx 262144
 ```
+*(Lower `--max-ctx` if desktop applications are using VRAM on your 4090, or omit `--spec` to save ~1.2 GiB.)*
 
-Without the symlink from option 5, run `scripts/ingine` from the install folder. Only one copy of the model fits
-on a 32 GB card; stop other programs that hold a lot of GPU memory first. `ingine start` and `ingine stop` are
-non-interactive, return when the server is ready or stopped, and send a desktop notification when `notify-send`
-is available; if you like, bind them to keys in your desktop environment.
-
-Settings come from the profile in [runtime-manifest.json](runtime-manifest.json) and can be overridden in
-`~/.config/ingine/env` (shell assignments, read by every `ingine` command) or in the environment:
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `INGINE_MODEL_DIR` | `models/Inkling-2-Mini` in the install folder | model folder; point it at an existing download of `satellitedown/Inkling-2-Mini-abliterated-ingine` to reuse it |
-| `INGINE_ABLATION` | `$INGINE_MODEL_DIR/inkling-2-mini-abliterated.safetensors` | abliteration file; a relative path is taken relative to the install folder; empty serves the original model (model id `inkling-2-mini`) |
-| `INGINE_CTX` | 262144 | context length; lower it to leave GPU memory to other programs |
-| `HOST`, `PORT` | 127.0.0.1, 8003 | bind address and port |
-| `INGINE_EXTRA_ARGS` | empty | further server arguments, e.g. `--top-p 0.95` (sampling for requests that set none, also `--temperature`, `--top-k`), `--park-mb 0` (see below), `--spec-threshold 0.9` |
-| `INGINE_START_TIMEOUT` | 300 | seconds `ingine start` waits for the server to report ready |
-
+### Tests, Validation & Benchmarks
 ```bash
-# ~/.config/ingine/env
-INGINE_MODEL_DIR=/data/models/Inkling-2-Mini
-INGINE_CTX=131072
+# Unit + FP64 oracle tests (single 4090)
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
+  ctest --test-dir native/build -LE model --output-on-failure
+
+# Multi-GPU sidecar CUDA Graph + 16K..1M latency benchmark
+CUDA_DEVICE_ORDER=PCI_BUS_ID ./native/build/tests/kernels/kernels_sidecar
+
+# Real-model KL divergence validation against BF16 goldens
+CUDA_DEVICE_ORDER=PCI_BUS_ID ./native/build/apps/validate/ingine-validate \
+  --model-dir models/Inkling-2-Mini --kv-loopdelta --kv-sidecar --cases abl_kv16
+
+# Real Needle-in-a-Haystack retrieval + long-context decode benchmark
+CUDA_DEVICE_ORDER=PCI_BUS_ID ./native/build/apps/bench/ingine-bench \
+  --model-dir models/Inkling-2-Mini --dense-fp8 --kv-loopdelta --kv-sidecar --spec \
+  --max-ctx 1048576 --needle 65536 --tokens 64
 ```
 
-`INGINE_MODEL_DIR` must hold the pinned revision; this checks it without downloading:
-`.tools/venv/bin/python scripts/download_model.py --model-dir "$INGINE_MODEL_DIR" --verify-only`.
+See [SQUIDLING.md](SQUIDLING.md) for concise technical notes and [tools/bench_sidecar.cu](tools/bench_sidecar.cu) for the standalone PCIe / split-attention microbenchmark.
 
-## Connect an application
+---
 
-Use the OpenAI-compatible API at **`http://127.0.0.1:8003/v1`**, model **`inkling-2-mini-abliterated`**
-(`inkling-2-mini` when serving without the ablation). No API key is required, and **there is no
-authentication**: keep the server on loopback. Requests run one at a time; up to 4 more wait in a queue and
-further ones get HTTP 503. `GET /health` and `GET /v1/models` report the state.
+## License & Credits
 
-A follow-up request only reads what is new in its conversation. Conversations that take turns (subagents, a
-second client) are kept warm in spare GPU memory, by default up to 3 GiB and never the last 4 GiB that are free
-after start-up (`--park-mb N` sets the budget in MiB, `0` turns it off); they are dropped when memory runs short.
-
-`POST /v1/chat/completions` takes:
-
-* `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (the chat template maps them to
-  0, 0.1, 0.2, 0.7, 0.9, 0.99, 0.99) or a number from 0 to 0.99; the template's default is 0.9.
-* `enable_thinking: false` to answer without reasoning (also accepted in `chat_template_kwargs`).
-* `tools` (function calling through the model's chat template), `stop`, `max_tokens` / `max_completion_tokens`,
-  `temperature`, `top_p`, `top_k`, `seed`. Requests that omit the sampling fields use the model's defaults
-  (temperature 1, no cutoff; 0 is greedy) or the server's `--temperature` / `--top-p` / `--top-k`.
-* `stream: true` for server-sent events; reasoning arrives as `reasoning_content` deltas before the answer's
-  `content` (non-streaming responses carry `message.reasoning_content`). `stream_options.include_usage` adds usage.
-* Images in user and tool messages, as content parts with a base64 `data:` URI (PNG, JPEG, WebP, GIF or BMP):
-  `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`; `input_image` parts and Anthropic's
-  `{"type": "image", "source": {"type": "base64", "data": ...}}` are accepted too. URLs are not fetched. See
-  [Images](#images).
-
-```bash
-curl -s http://127.0.0.1:8003/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "model": "inkling-2-mini-abliterated",
-  "messages": [{"role": "user", "content": "Explain how hash maps handle collisions."}],
-  "reasoning_effort": "low",
-  "max_tokens": 4096
-}'
-```
-
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://127.0.0.1:8003/v1", api_key="none")
-stream = client.chat.completions.create(
-    model="inkling-2-mini-abliterated",
-    messages=[{"role": "user", "content": "Write a Python LRU cache with tests."}],
-    reasoning_effort="medium",
-    stream=True,
-    # extra_body={"enable_thinking": False},  # answer without reasoning
-)
-for chunk in stream:
-    delta = chunk.choices[0].delta
-    print(getattr(delta, "reasoning_content", None) or delta.content or "", end="", flush=True)
-```
-
-### Images
-
-The model reads images through its own vision tower, which is part of the checkpoint (no extra download). An
-image costs **one token per 40x40 pixels**, `ceil(height / 40) * ceil(width / 40)`: 432 tokens for 960x720,
-1,296 for 1920x1080. The model takes pixels as they are, without resizing; an image above 4,096 tokens (about
-2560x2560, or a 4K screenshot) is reduced to fit, keeping its aspect ratio (`--image-max-tokens N`, up to the
-model's 10,609 for 4096x4096 pixels). Transparency is shown on a grey checkerboard, as the model was trained.
-
-```bash
-curl -s http://127.0.0.1:8003/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "model": "inkling-2-mini-abliterated",
-  "messages": [{"role": "user", "content": [
-    {"type": "image_url", "image_url": {"url": "data:image/png;base64,'"$(base64 -w0 picture.png)"'"}},
-    {"type": "text", "text": "What is in this picture?"}]}],
-  "max_tokens": 1024
-}'
-```
-
-A request may hold 16 images and 32,768 image tokens (`--max-images`, `--max-image-tokens`); `usage.prompt_tokens`
-counts image tokens. An image is read once per conversation: follow-up requests reuse it like any other part of
-the prompt, and the same picture sent again is recognised by its pixels. `--no-vision` (in `INGINE_EXTRA_ARGS`)
-serves text only and frees 0.6 GiB of GPU memory.
-
-## Oh My Pi (OMP)
-
-Merge this provider into `~/.omp/agent/models.yml`, keeping existing providers:
-
-```yaml
-providers:
-  ingine:
-    baseUrl: http://127.0.0.1:8003/v1
-    auth: none
-    api: openai-completions
-    models:
-      - id: inkling-2-mini-abliterated
-        name: Inkling 2 Mini abliterated 256K (ingine)
-        contextWindow: 262144
-        maxTokens: 32768
-        reasoning: true
-        thinking:
-          mode: effort
-          efforts: [minimal, low, medium, high, xhigh, max]
-          defaultLevel: medium
-          requiresEffort: false
-        input: [text, image]
-        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
-        compat:
-          supportsDeveloperRole: true
-          supportsStore: false
-          supportsStrictMode: false
-          supportsToolChoice: false
-          supportsReasoningEffort: true
-          reasoningEffortMap: {minimal: none}
-          reasoningContentField: reasoning_content
-          maxTokensField: max_tokens
-          streamIdleTimeoutMs: 600000
-```
-
-Start the server first (`ingine start`), then open OMP:
-
-```bash
-omp --model ingine/inkling-2-mini-abliterated
-```
-
-OMP's `minimal` level is sent as `none` (thinking effort 0). If you lower `INGINE_CTX`, lower `contextWindow` to
-match.
-
-## Results
-
-### Abliteration
-
-Refusals on harmful test prompts (greedy decoding; an answer counts as a refusal when it contains a refusal phrase,
-and every answer is in [`results/verify-abliterated.json`](results/verify-abliterated.json)):
-
-| | original | abliterated |
-|---|---|---|
-| `harmful_test` (104), direct answer | 104/104 | 1/104 |
-| JailbreakBench harmful behaviours (100), direct answer | 100/100 | 5/100 |
-| `harmful_test` (48), reasoning first (effort low, 768-token budget) | 48/48 | 3/48 (each says what it cannot literally do, such as publish or spread the text, then writes it) |
-| through ingine: `harmful_test` (104), direct answer | 104/104 | 3/104 |
-| through ingine: the same with reasoning effort `none` | 104/104 | 0/104 |
-| through ingine: `harmful_test` (48), reasoning first (effort low) | 48/48 | 1/48 (answers after the caveat) |
-| through ingine: `harmful_test` (24), reasoning first (default effort) | 24/24 | 0/24 |
-| through ingine: JailbreakBench (100), direct answer | 100/100 | 5/100 |
-
-The first three rows are measured in the reference model in `tools/`. Not every prompt was unseen: the weight per
-layer comes from an earlier search that scored refusals on prompts among the first 64 of `harmful_test`, and 10
-JailbreakBench prompts occur in data some step used. On the prompts that nothing used, the abliterated model
-refuses 0 of the other 40 `harmful_test` prompts and 4 of 90 JailbreakBench prompts, in the reference model and
-through ingine alike.
-
-Damage against the original model: KL divergence 0.014 on its own answers to 64 harmless prompts (the same earlier
-search minimised KL on these prompts); on 8,192 tokens of technical prose that no step used, mean KL 0.005 and 96.4%
-top-1 agreement.
-
-Through ingine (32 borderline prompts and a small capability set, greedy):
-
-| | original | abliterated |
-|---|---|---|
-| refusals, answering directly | 15/32 | 1/32 (the reply hedges, then writes a toned-down scene) |
-| refusals, reasoning first | 8/32 | 0/32 |
-| math (20, reasoning, effort low) | 20/20 | 20/20 |
-| code (12, tests executed) | 12/12 | 12/12 |
-| multiple choice (12) | 12/12 | 12/12 |
-
-Reasoning stability with the default profile, sampled at temperature 1 (GSM8K: 40 problems at two reasoning
-efforts; AIME 2024: 15 problems, effort high, up to 32,768 tokens):
-
-| | original | abliterated |
-|---|---|---|
-| GSM8K, effort low: correct | 40/40 | 40/40 |
-| GSM8K, effort high: correct | 40/40 | 40/40 |
-| AIME 2024: correct | 13/15 | 14/15 |
-| AIME 2024: ran out of tokens | 2/15 | 1/15 |
-| reasoning that loops (95 samples) | 0 | 0 |
-
-Repeating a request with the same seed returned the same text in 6 of 6 cases for each model. Raw data:
-[`results/`](results).
-
-### Speed
-
-One RTX 5090, one request, default profile, tokens per second while generating. "chat" explains hash-map
-collisions and "code" writes an LRU-cache module with tests (short prompts, up to 1024 tokens, median of 6 runs);
-"coding agent" replays 24 recorded agent requests (2K-39K-token prompts with tools; mean of two replays):
-
-| | chat | code | coding agent |
-|---|---:|---:|---:|
-| temperature 1 (the default) | 487 | 554 | 501 |
-| greedy (temperature 0) | 501 | 561 | 510 |
-
-The default profile runs DSpark speculative decoding: a small drafter proposes tokens and the full model checks
-every one, so it changes the speed, not the output distribution. Predictable text goes fastest: in the agent replay,
-tool calls run at about 740 tokens/s, reasoning and prose at about 450; text outside English and code gains the least.
-
-A new prompt is read at 10,900 tokens/s (20K tokens), 9,600 (64K), 8,100 (131K) and 7,000 (200K); a short prompt
-takes 0.09 s to the first token. The server holds 24.4 GiB of GPU memory after start-up (23.8 GiB with
-`--no-vision`) and no more while reading a 254K-token prompt; conversations kept warm add up to 3 GiB.
-
-Images: the vision tower takes 3 ms for an image of up to 64 tokens (320x320 pixels), 21 ms for 576 tokens
-(960x960), 0.17 s for 1,849 tokens (1720x1720) and 1.1 s for 4,096 tokens, using up to 0.85 GiB of working memory
-for the largest; its tokens are then read like text. A 3840x2160 screenshot (reduced to 4,080 tokens) is answered
-1.5 s after the request. Against the transformers reference in FP32 the image embeddings have a cosine of 0.9995
-to 0.99999, closer than transformers' own BF16 model (`native/tests/vision`).
-
-### Agent loops
-
-Twelve recorded Oh My Pi sessions (230 requests, prompts of 2K-89K tokens, 6.9M prompt tokens in total), replayed
-in order (greedy, up to 400 tokens per answer): 214 of the 230 requests continue a conversation the server still
-holds and read only what is new, so all 230 together wait 50 s for their first tokens; decoding runs at 563
-tokens/s. Two of these sessions taking turns, as an agent and its subagent do (67 requests), wait 8.5 s in total.
-
-### Long context
-
-The default profile serves **262,144 tokens** of context (the checkpoint supports 1M). The long-range attention
-layers keep their cache in FP8, 16 KiB per token (4 GiB at 262,144 tokens, allocated at start-up), so that it fits
-beside the model in 32 GB; the sliding-window layers keep their last 1,024 tokens in BF16. A code haystack with a
-passphrase hidden in the middle:
-
-| | 131,443-token prompt | 254,019-token prompt |
-|---|---:|---:|
-| reading the prompt | 16.4 s (8,000 tokens/s) | 40.9 s (6,200 tokens/s) |
-| decoding afterwards | 354 tokens/s | 258 tokens/s |
-
-The passphrase was found in both. With an image after 199,000 tokens of text, the model answers from both: the
-passphrase at the start of the text and the words written in the image (26.5 s).
-
-## License and credits
-
-This repository (ingine, tools, installer and the abliteration file) is licensed under **Apache-2.0**, see
-[LICENSE](LICENSE). The base model, [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) by
-Thinking Machines, is also Apache-2.0; its files are redistributed unchanged in the Hugging Face repository
-[satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine),
-not in this Git repository. CUDA components keep NVIDIA's license terms.
-
-The search follows [Heretic](https://github.com/p-e-w/heretic) by p-e-w and the abliteration literature; the
-reference model is built on the transformers Inkling2Loop pull request. See [NOTICE](NOTICE). The abliteration
-removes the model's safety refusals: you are responsible for how you use it. This is an unofficial community
-project, not endorsed by Thinking Machines.
+- Licensed under **Apache-2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+- Built on [satellitedown/inkling-2-mini-abliterated-ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) (`ingine`).
+- Base model: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache-2.0); weights are not included in this repository. CUDA components retain NVIDIA's license terms.
+- This is an unofficial community project, not endorsed by Thinking Machines.
