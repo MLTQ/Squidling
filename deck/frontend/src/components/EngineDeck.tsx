@@ -75,9 +75,6 @@ export const EngineDeck: React.FC<EngineDeckProps> = ({
 
   const setField = <K extends keyof ServeConfig>(key: K, val: ServeConfig[K]) => {
     const next = { ...draftConfig, [key]: val };
-    if (key === 'loop_passes' && Number(val) > 3) {
-      next.kv_sidecar = false;
-    }
     onDraftChange(next);
   };
 
@@ -349,8 +346,8 @@ export const EngineDeck: React.FC<EngineDeckProps> = ({
               {
                 k: 'kv_sidecar' as const,
                 label: 'Sidecar GPU (--kv-sidecar)',
-                desc: draftConfig.loop_passes > 3 ? '3-pass only' : '0 B full KV on 4090',
-                disabled: draftConfig.loop_passes > 3,
+                desc: '0 B full KV on 4090 (3p/4p/5p)',
+                disabled: false,
               },
               { k: 'no_vision' as const, label: 'Text-Only (--no-vision)', desc: 'Saves 0.60 GB VRAM' },
             ].map((sw) => (

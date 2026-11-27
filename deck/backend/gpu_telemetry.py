@@ -103,7 +103,7 @@ def estimate_vram_gb(cfg: dict[str, Any]) -> dict[str, Any]:
     loop_passes = max(3, min(5, int(cfg.get("loop_passes", 3))))
     max_ctx = max(4096, int(cfg.get("max_ctx", 131072)))
     kv_mode = str(cfg.get("kv_mode", "loopdelta"))
-    sidecar = bool(cfg.get("kv_sidecar", False)) and loop_passes == 3
+    sidecar = bool(cfg.get("kv_sidecar", False))
 
     # Full-attention KV KiB/token across 8 visits (3-pass) + extra loop passes
     extra_visits = (loop_passes - 3) * 2

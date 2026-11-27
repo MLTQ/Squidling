@@ -61,18 +61,18 @@ def build_presets(repo_dir: Path) -> list[dict[str, Any]]:
         },
         {
             "id": "evolved_4p_deep",
-            "name": "Deep-Loop 4-Pass (Single 4090)",
-            "badge": "4-Pass · 159–183 tok/s",
-            "description": "Extra mid-stack recurrent pass (L6..17 × 4) stabilized with native CUDA FP-Solve and 2-bit LoopDelta-TQ delta KV (+120 MB VRAM).",
+            "name": "Deep-Loop 4-Pass + Sidecar",
+            "badge": "4-Pass · 512K Sidecar",
+            "description": "Extra mid-stack recurrent pass (L6..17 × 4, 10 full visits) with 2-bit LoopDelta-TQ hosted on secondary GPU (0 B full KV on 4090).",
             "config": {
                 **DEFAULT_SERVE_CONFIG,
                 "es_weights": best_overlay,
                 "loop_passes": 4,
                 "kv_mode": "loopdelta",
-                "kv_sidecar": False,
-                "max_ctx": 65536,
+                "kv_sidecar": True,
+                "max_ctx": 524288,
                 "no_vision": False,
-                "cuda_visible_devices": "1",
+                "cuda_visible_devices": "",
             },
         },
         {
@@ -288,7 +288,7 @@ class ProcessManager:
             cmd.append("--kv-tq4")
         elif kv_mode == "fp8":
             cmd.append("--kv-fp8")
-        if cfg.get("kv_sidecar", False) and lp == 3:
+        if cfg.get("kv_sidecar", False):
             cmd.append("--kv-sidecar")
         if cfg.get("embed_cpu", True):
             cmd.append("--embed-cpu")
@@ -311,7 +311,7 @@ class ProcessManager:
 
         env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
         cvd = str(cfg.get("cuda_visible_devices", "")).strip()
-        if cfg.get("kv_sidecar", False) and lp == 3:
+        if cfg.get("kv_sidecar", False):
             env["CUDA_VISIBLE_DEVICES"] = ""
         elif cvd != "":
             env["CUDA_VISIBLE_DEVICES"] = cvd

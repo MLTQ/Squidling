@@ -47,7 +47,6 @@ constexpr int KV_DIM = HKV * D;  // 1024
 constexpr int DREL = 16;
 constexpr int EXT = 1024;
 constexpr int MAX_M = 8;
-constexpr int NUM_FULL = 8;
 constexpr int MAX_SPLITS = 64;
 
 // 16-token head-major tile sizes (exact same bytes/token as row-major: 8.25 KiB TQ4, 6.375 KiB LoopDelta-TQ)
@@ -76,7 +75,7 @@ constexpr float LOG2E = 1.4426950408889634f;
 constexpr float QSCALE = 0.08838834764831845f * LOG2E;  // (1 / sqrt(128)) * log2(e)
 constexpr float NEG_INIT = -1e30f;
 
-constexpr std::array<int, NUM_FULL> kFullAnchor = {-1, -1, -1, 1, 2, 1, 2, -1};
+constexpr std::array<int, 8> kDefaultFullAnchor3Pass = {-1, -1, -1, 1, 2, 1, 2, -1};
 
 // ---- Architecture-neutral BF16 / PTX helpers (work identically on sm_75, sm_89, sm_120) ----
 
@@ -1366,9 +1365,11 @@ struct Sidecar::Impl {
   int num_tiles = 0;
   int max_chunk = 0;
   bool use_loopdelta = false;
+  int num_full = 8;
 
-  std::array<std::size_t, NUM_FULL> full_off{};
-  std::array<std::size_t, NUM_FULL> tile_bytes{};
+  std::vector<int> full_anchor;
+  std::vector<std::size_t> full_off;
+  std::vector<std::size_t> tile_bytes;
   std::size_t total_kv_half_bytes = 0;
 
   // Sidecar GPU resources
@@ -1407,13 +1408,20 @@ struct Sidecar::Impl {
   RowsTransferJob rows_job{};
   std::thread worker;
 
-  Impl(int pri_dev, int ctx, int chunk, bool ld2, const std::array<const float*, 8>& rel_proj_pri,
-       cudaStream_t pri_stream)
+  Impl(int pri_dev, int ctx, int chunk, bool ld2, const std::vector<const float*>& rel_proj_pri,
+       const std::vector<int>& anchors, cudaStream_t pri_stream)
       : primary_dev(pri_dev),
         max_ctx(ctx),
         num_tiles((ctx + kTileToks - 1) / kTileToks),
         max_chunk(std::max(chunk, 1)),
-        use_loopdelta(ld2) {
+        use_loopdelta(ld2),
+        num_full(int(rel_proj_pri.size())),
+        full_anchor(anchors),
+        full_off(rel_proj_pri.size(), 0),
+        tile_bytes(rel_proj_pri.size(), 0) {
+    if (num_full <= 0 || int(full_anchor.size()) != num_full) {
+      throw std::invalid_argument("Sidecar: rel_proj_pri and full_anchor must be non-empty and same size");
+    }
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
     if (count < 2) {
@@ -1432,9 +1440,9 @@ struct Sidecar::Impl {
     if (sidecar_dev < 0) throw std::runtime_error("--kv-sidecar: no usable secondary GPU found");
 
     total_kv_half_bytes = 0;
-    for (int fi = 0; fi < NUM_FULL; ++fi) {
+    for (int fi = 0; fi < num_full; ++fi) {
       full_off[fi] = total_kv_half_bytes;
-      tile_bytes[fi] = (use_loopdelta && kFullAnchor[fi] >= 0) ? kLd2TileBytes : kTq4TileBytes;
+      tile_bytes[fi] = (use_loopdelta && full_anchor[fi] >= 0) ? kLd2TileBytes : kTq4TileBytes;
       total_kv_half_bytes += std::size_t(HKV) * std::size_t(num_tiles) * tile_bytes[fi];
     }
 
@@ -1443,10 +1451,10 @@ struct Sidecar::Impl {
     CUDA_CHECK(cudaGetDeviceProperties(&p_sc, sidecar_dev));
     std::fprintf(stderr,
                  "[sidecar] primary=GPU%d (%s, sm_%d%d) | sidecar=GPU%d (%s, sm_%d%d, %.2f GiB free) | "
-                 "kv=%s (16-tok tiled) | max_ctx=%d (%.2f GiB KV on sidecar, 0.00 GiB on primary)\n",
+                 "kv=%s (16-tok tiled, %d full visits) | max_ctx=%d (%.2f GiB KV on sidecar, 0.00 GiB on primary)\n",
                  primary_dev, p_pri.name, p_pri.major, p_pri.minor, sidecar_dev, p_sc.name, p_sc.major, p_sc.minor,
-                 double(best_free) / (1024.0 * 1024.0 * 1024.0), use_loopdelta ? "LoopDelta-TQ" : "TQ4", max_ctx,
-                 double(2 * total_kv_half_bytes) / (1024.0 * 1024.0 * 1024.0));
+                 double(best_free) / (1024.0 * 1024.0 * 1024.0), use_loopdelta ? "LoopDelta-TQ" : "TQ4", num_full,
+                 max_ctx, double(2 * total_kv_half_bytes) / (1024.0 * 1024.0 * 1024.0));
 
     const unsigned flags = cudaHostAllocMapped | cudaHostAllocPortable;
     CUDA_CHECK(cudaHostAlloc(&mb, sizeof(DecodeMailbox), flags));
@@ -1467,10 +1475,10 @@ struct Sidecar::Impl {
       CUDA_CHECK(cudaMalloc(&pri_pf_out, std::size_t(max_chunk) * HQ * D * sizeof(std::uint16_t)));
     }
 
-    std::vector<float> h_rel_proj(std::size_t(NUM_FULL) * DREL * EXT);
+    std::vector<float> h_rel_proj(std::size_t(num_full) * DREL * EXT);
     {
       ScopedDevice sd(primary_dev);
-      for (int fi = 0; fi < NUM_FULL; ++fi) {
+      for (int fi = 0; fi < num_full; ++fi) {
         CUDA_CHECK(cudaMemcpyAsync(h_rel_proj.data() + std::size_t(fi) * DREL * EXT, rel_proj_pri[fi],
                                    std::size_t(DREL) * EXT * sizeof(float), cudaMemcpyDeviceToHost, pri_stream));
       }
@@ -1541,7 +1549,7 @@ struct Sidecar::Impl {
   }
 
   cudaError_t run_decode_on_sidecar(int fi, int M, int p0) {
-    const int anc = use_loopdelta ? kFullAnchor[fi] : -1;
+    const int anc = use_loopdelta ? full_anchor[fi] : -1;
     const bool is_ld2 = (anc >= 0);
 
     cudaError_t err = cudaSuccess;
@@ -1599,7 +1607,7 @@ struct Sidecar::Impl {
     const int fi = job.full_visit;
     const int pos0 = job.pos0;
     const int T = job.T;
-    const int anc = use_loopdelta ? kFullAnchor[fi] : -1;
+    const int anc = use_loopdelta ? full_anchor[fi] : -1;
     const bool is_ld2 = (anc >= 0);
 
     cudaError_t err = cudaSuccess;
@@ -1649,7 +1657,7 @@ struct Sidecar::Impl {
     char* p = static_cast<char*>(job.host_ptr);
     cudaError_t err = cudaSuccess;
     for (std::uint8_t* base : {k_full, v_full}) {
-      for (int fi = 0; fi < NUM_FULL; ++fi) {
+      for (int fi = 0; fi < num_full; ++fi) {
         const std::size_t head_stride = std::size_t(num_tiles) * tile_bytes[fi];
         const std::size_t w = std::size_t(n_tiles) * tile_bytes[fi];
         for (int g = 0; g < HKV; ++g) {
@@ -1702,9 +1710,16 @@ struct Sidecar::Impl {
 };
 
 Sidecar::Sidecar(int primary_dev, int max_ctx, int max_prefill_chunk, bool use_loopdelta,
-                 const std::array<const float*, 8>& rel_proj_primary, cudaStream_t primary_stream)
+                 const std::vector<const float*>& rel_proj_primary, const std::vector<int>& full_anchor,
+                 cudaStream_t primary_stream)
     : impl_(std::make_unique<Impl>(primary_dev, max_ctx, max_prefill_chunk, use_loopdelta, rel_proj_primary,
-                                   primary_stream)) {}
+                                   full_anchor, primary_stream)) {}
+
+Sidecar::Sidecar(int primary_dev, int max_ctx, int max_prefill_chunk, bool use_loopdelta,
+                 const std::array<const float*, 8>& rel_proj_primary, cudaStream_t primary_stream)
+    : Sidecar(primary_dev, max_ctx, max_prefill_chunk, use_loopdelta,
+              std::vector<const float*>(rel_proj_primary.begin(), rel_proj_primary.end()),
+              std::vector<int>(kDefaultFullAnchor3Pass.begin(), kDefaultFullAnchor3Pass.end()), primary_stream) {}
 
 Sidecar::~Sidecar() = default;
 

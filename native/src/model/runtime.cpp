@@ -91,13 +91,18 @@ void Runtime::init() {
   if (options.kv_sidecar) {
     int pri_dev = 0;
     CUDA_CHECK(cudaGetDevice(&pri_dev));
-    std::array<const float*, NUM_FULL_VISITS> rel_proj{};
-    for (int v = 0; v < NUM_VISITS; ++v) {
-      const int fi = FULL_INDEX[v];
-      if (fi >= 0) rel_proj[fi] = ptr<float>(weights_.layers[VISITS[v].layer].rel_proj);
+    const int nf = state_.plan.num_full_visits;
+    std::vector<const float*> rel_proj(std::size_t(nf), nullptr);
+    std::vector<int> full_anchor(std::size_t(nf), -1);
+    for (int v = 0; v < nv; ++v) {
+      const int fi = state_.plan.full_index[v];
+      if (fi >= 0) {
+        rel_proj[fi] = ptr<float>(weights_.layers[state_.plan.visits[v].layer].rel_proj);
+        full_anchor[fi] = state_.plan.full_anchor[fi];
+      }
     }
     state_.sidecar = std::make_shared<kernels::sidecar::Sidecar>(pri_dev, options.max_ctx, options.prefill_chunk,
-                                                                 state_.kv_loopdelta, rel_proj, stream_);
+                                                                 state_.kv_loopdelta, rel_proj, full_anchor, stream_);
   }
   decoder_ = std::make_unique<Decoder>(weights_, ablation_, state_, true);
   pos_ = DeviceBuffer(sizeof(std::int64_t));

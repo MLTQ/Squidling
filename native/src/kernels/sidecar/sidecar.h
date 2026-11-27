@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace ingine::kernels::sidecar {
 
@@ -60,7 +61,13 @@ struct PrefillArgs {
 class Sidecar {
  public:
   // Allocates full-attention KV caches on the best secondary GPU != primary_dev.
-  // rel_proj_primary[fi] points to [16, 1024] FP32 rel_proj weights on primary_dev for each full visit 0..7.
+  // Supports dynamic mid-stack loop passes (e.g. 8 full visits for 3-pass, 10 for 4-pass, 12 for 5-pass).
+  // rel_proj_primary[fi] points to [16, 1024] FP32 rel_proj weights on primary_dev; full_anchor[fi] is the
+  // LoopDelta-TQ anchor full-visit index (-1 for 4-bit TQ4 anchors, >=0 for 2-bit LD2 delta visits).
+  Sidecar(int primary_dev, int max_ctx, int max_prefill_chunk, bool use_loopdelta,
+          const std::vector<const float*>& rel_proj_primary, const std::vector<int>& full_anchor,
+          cudaStream_t primary_stream);
+  // Convenience overload for standard 3-pass (8 full visits).
   Sidecar(int primary_dev, int max_ctx, int max_prefill_chunk, bool use_loopdelta,
           const std::array<const float*, 8>& rel_proj_primary, cudaStream_t primary_stream);
   ~Sidecar();

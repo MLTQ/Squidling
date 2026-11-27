@@ -51,9 +51,7 @@ State make_state(int max_ctx, bool kv_fp8, bool kv_tq4, bool kv_loopdelta, bool 
     throw std::invalid_argument("kv_fp8, kv_tq4 and kv_loopdelta are mutually exclusive");
   if (kv_sidecar && kv_fp8)
     throw std::invalid_argument("kv_sidecar supports TQ4 (--kv-tq4) or LoopDelta-TQ (--kv-loopdelta), not --kv-fp8");
-  if (kv_sidecar && loop_passes != PASSES)
-    throw std::invalid_argument("kv_sidecar currently supports loop_passes=3; omit --kv-sidecar for 4/5-pass looping");
-  if (kv_sidecar && !kv_tq4 && !kv_loopdelta) kv_loopdelta = true;  // default sidecar format: LoopDelta-TQ (6.375 KiB/tok)
+  if (kv_sidecar && !kv_tq4 && !kv_loopdelta) kv_loopdelta = true;  // default sidecar format: LoopDelta-TQ
   State st;
   st.plan = make_loop_plan(loop_passes);
   st.max_ctx = max_ctx;
