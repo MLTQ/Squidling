@@ -428,4 +428,43 @@ void verify_publish(const std::int32_t* m, const std::int32_t* accepted, const s
   CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void apply_steering_kernel(float* __restrict__ y, int rows, int cols, const float* __restrict__ bias,
+                                      const float* __restrict__ gain, const std::int32_t* __restrict__ active_flag) {
+  if (*active_flag == 0) return;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * cols;
+  if (idx >= total) return;
+  const int c = static_cast<int>(idx % cols);
+  y[idx] = fmaf(y[idx], 1.0f + gain[c], bias[c]);
+}
+
+__global__ void accum_rows_sum_kernel(const float* __restrict__ y, int start_row, int count, int cols,
+                                      float* __restrict__ out_sum) {
+  const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= cols) return;
+  float acc = 0.0f;
+  for (int r = 0; r < count; ++r) {
+    acc += y[std::size_t(start_row + r) * cols + c];
+  }
+  out_sum[c] += acc;
+}
+
+}  // namespace
+
+void apply_steering(float* y, int rows, int cols, const float* bias, const float* gain,
+                    const std::int32_t* active_flag, cudaStream_t stream) {
+  if (!bias || !gain || !active_flag || rows <= 0 || cols <= 0) return;
+  const long long total = static_cast<long long>(rows) * cols;
+  apply_steering_kernel<<<blocks_for(total), kThreads, 0, stream>>>(y, rows, cols, bias, gain, active_flag);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void accum_rows_sum(const float* y, int start_row, int count, int cols, float* out_sum, cudaStream_t stream) {
+  if (count <= 0 || cols <= 0) return;
+  accum_rows_sum_kernel<<<blocks_for(cols), kThreads, 0, stream>>>(y, start_row, count, cols, out_sum);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace ingine::model

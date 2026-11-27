@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -483,6 +484,55 @@ int main(int argc, char** argv) {
                            {"mean_rel", st_fp.mean_rel},
                            {"max_rel", st_fp.max_rel},
                            {"sec", st_fp.sec}});
+        } else if (cmd == "capture_visits") {
+          const std::string sys = req.value("system", std::string());
+          const std::string eff = req.value("effort", std::string("none"));
+          const bool think = req.value("enable_thinking", false);
+          const std::string out_bin = req.at("out_bin").get<std::string>();
+          std::vector<ingine::model::EsSession::VisitCaptureItem> items;
+          for (const auto& it : req.at("items")) {
+            const std::string pr = it.at("prompt").get<std::string>();
+            const std::string c = it.value("content", std::string());
+            auto ids = render_chat(fmt, pr, sys, eff, think).ids;
+            const int p_len = int(ids.size());
+            if (!c.empty()) {
+              const auto cids = tok.encode(c, /*special=*/false);
+              ids.insert(ids.end(), cids.begin(), cids.end());
+            }
+            ingine::model::EsSession::VisitCaptureItem ci;
+            ci.ids = std::move(ids);
+            // Pool across all assistant response tokens (or last token if no content)
+            ci.start_pos = c.empty() ? std::max(0, p_len - 1) : std::max(0, p_len - 1);
+            items.push_back(std::move(ci));
+          }
+          const auto cap = session->capture_visit_means(items);
+          std::ofstream fout(out_bin, std::ios::binary | std::ios::trunc);
+          if (!fout) throw std::runtime_error("cannot open out_bin: " + out_bin);
+          fout.write(reinterpret_cast<const char*>(cap.means.data()),
+                     std::streamsize(cap.means.size() * sizeof(float)));
+          fout.close();
+          write_json_line({{"ok", true},
+                           {"num_items", cap.num_items},
+                           {"num_visits", cap.num_visits},
+                           {"hidden_dim", cap.hidden_dim},
+                           {"out_bin", out_bin},
+                           {"sec", cap.sec}});
+        } else if (cmd == "set_steering") {
+          ingine::model::SteeringConfig sc;
+          if (!req.value("clear", false) && req.contains("layers") && req.at("layers").is_array()) {
+            for (const auto& it : req.at("layers")) {
+              ingine::model::SteeringLayerSpec sp;
+              sp.path = it.value("path", std::string());
+              sp.strength = it.value("strength", 0.0f);
+              sp.mode = it.value("mode", std::string("both"));
+              sp.top_k = it.value("top_k", 512);
+              sp.visit_min = it.value("visit_min", 0);
+              sp.visit_max = it.value("visit_max", 71);
+              if (!sp.path.empty() && std::abs(sp.strength) > 1e-6f) sc.layers.push_back(std::move(sp));
+            }
+          }
+          session->generator().set_steering(sc);
+          write_json_line({{"ok", true}, {"active_layers", sc.layers.size()}});
         } else {
           write_json_line({{"ok", false}, {"error", "unknown cmd: " + cmd}});
         }

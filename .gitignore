@@ -19,6 +19,8 @@ results/serve-*.log
 /native/build*
 # squidling-es checkpoints and logs
 /es_runs
+# generated affect steering profiles (.safetensors + .json)
+/steering
 # Squidling Control Deck runtime/build artifacts
 /.venv-deck
 deck/frontend/node_modules/

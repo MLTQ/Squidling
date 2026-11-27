@@ -429,6 +429,43 @@ class ProcessManager:
         await self.rsi.stop()
         return {"ok": True}
 
+    async def start_affect_discovery(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        if self.serve.running:
+            raise RuntimeError("Stop ingine-serve first so GPU VRAM is free for Affect Neuron Discovery.")
+        if self.rsi.running:
+            raise RuntimeError("A background GPU job (RSI / Affect Discovery) is already running.")
+        script = self.repo_dir / "tools" / "es" / "affect_lab.py"
+        cmd = [
+            sys.executable,
+            str(script),
+            "--out-dir",
+            str(self.repo_dir / "steering"),
+            "--cuda-visible-devices",
+            str(cfg.get("cuda_visible_devices", self.serve_config.get("cuda_visible_devices", "1") or "1")),
+            "--loop-passes",
+            str(max(3, min(5, int(cfg.get("loop_passes", 3))))),
+        ]
+        custom_label = str(cfg.get("custom_label", "")).strip()
+        if custom_label:
+            cmd += ["--custom-label", custom_label]
+            custom_desc = str(cfg.get("custom_description", "")).strip()
+            if custom_desc:
+                cmd += ["--custom-description", custom_desc]
+        else:
+            concepts = str(cfg.get("concepts", "curiosity,melodramatic,contentment,concise,warmth")).strip()
+            cmd += ["--concepts", concepts]
+        es_w = str(cfg.get("es_weights", self.serve_config.get("es_weights", ""))).strip()
+        if es_w:
+            cmd += ["--es-weights", self._resolve(es_w)]
+        self.rsi_config = {"mode": "affect_discovery", **cfg}
+        self.rsi_out_dir = self.repo_dir / "steering"
+        await self.rsi.start(cmd, cwd=self.repo_dir, env_overrides={"PYTHONUNBUFFERED": "1"})
+        return {
+            "ok": True,
+            "pid": self.rsi.proc.pid if self.rsi.proc else None,
+            "command": self.rsi.pretty_command(),
+        }
+
     def read_rsi_metrics(self) -> list[dict[str, Any]]:
         if not self.rsi_out_dir:
             return []

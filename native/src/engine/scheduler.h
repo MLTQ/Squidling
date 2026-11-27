@@ -85,6 +85,8 @@ class Scheduler {
   // Cancels the job and drops it from the waiting list if it has not started.
   void withdraw(const std::shared_ptr<Job>& job);
   SchedulerStats stats() const;
+  model::Generator& generator() { return generator_; }
+  const model::Generator& generator() const { return generator_; }
   // Fails waiting jobs ("server shutting down"), cancels the running one and joins the worker.
   void close();
 

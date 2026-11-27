@@ -191,6 +191,18 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     send_json(res, 200, Json{{"object", "list"}, {"data", Json::array({model_card()})}});
   } else if (path == "/v1/models/" + model_id_) {
     send_json(res, 200, model_card());
+  } else if (path == "/v1/steering") {
+    const model::SteeringConfig sc = scheduler_.generator().get_steering();
+    Json arr = Json::array();
+    for (const auto& l : sc.layers) {
+      arr.push_back(Json{{"path", l.path},
+                         {"strength", l.strength},
+                         {"mode", l.mode},
+                         {"top_k", l.top_k},
+                         {"visit_min", l.visit_min},
+                         {"visit_max", l.visit_max}});
+    }
+    send_json(res, 200, Json{{"ok", true}, {"layers", std::move(arr)}});
   } else {
     send_error(res, 404, "no route for GET " + path);
   }
@@ -198,6 +210,29 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
 
 void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res) {
   const std::string path = route_path(req);
+  if (path == "/v1/steering") {
+    try {
+      const Json body = req.body.empty() ? Json::object() : Json::parse(req.body);
+      model::SteeringConfig cfg;
+      if (!body.value("clear", false) && body.contains("layers") && body.at("layers").is_array()) {
+        for (const auto& item : body.at("layers")) {
+          model::SteeringLayerSpec sp;
+          sp.path = item.value("path", std::string());
+          sp.strength = item.value("strength", 0.0f);
+          sp.mode = item.value("mode", std::string("both"));
+          sp.top_k = item.value("top_k", 512);
+          sp.visit_min = item.value("visit_min", 0);
+          sp.visit_max = item.value("visit_max", 71);
+          if (!sp.path.empty() && std::abs(sp.strength) > 1e-6f) cfg.layers.push_back(std::move(sp));
+        }
+      }
+      scheduler_.generator().set_steering(cfg);
+      send_json(res, 200, Json{{"ok", true}, {"active_layers", cfg.layers.size()}});
+    } catch (const std::exception& e) {
+      send_error(res, 400, std::string("steering error: ") + e.what());
+    }
+    return;
+  }
   if (path != "/v1/chat/completions") {
     send_error(res, 404, "no route for POST " + path);
     return;

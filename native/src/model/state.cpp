@@ -92,6 +92,9 @@ State make_state(int max_ctx, bool kv_fp8, bool kv_tq4, bool kv_loopdelta, bool 
   st.conv_v = zeros(st.storage, DType::FP32, {nv, CONV_K - 1, KV_DIM});
   st.conv_attn = zeros(st.storage, DType::FP32, {nv, CONV_K - 1, HIDDEN});
   st.conv_mlp = zeros(st.storage, DType::FP32, {nv, CONV_K - 1, HIDDEN});
+  st.steer_bias = zeros(st.storage, DType::FP32, {MAX_VISITS, HIDDEN});
+  st.steer_gain = zeros(st.storage, DType::FP32, {MAX_VISITS, HIDDEN});
+  st.steer_flag = zeros(st.storage, DType::I32, {1});
   st.length = 0;
   return st;
 }

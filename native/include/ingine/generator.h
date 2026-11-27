@@ -107,6 +107,22 @@ struct RuntimeOptions {
   bool vision = false;
   // Opt-in AF_UNIX SOCK_DGRAM socket path to stream 4-depth residual taps (bf16 [4, H]) per step; empty = off.
   std::string tap_socket;
+  // Optional initial affect/concept steering vector (.safetensors) & signed strength.
+  std::filesystem::path steering;
+  float steering_strength = 0.0f;
+};
+
+struct SteeringLayerSpec {
+  std::string path;           // .safetensors with steer.bias [V, H] and/or steer.cohen_d [V, H]
+  float strength = 0.0f;      // signed multiplier (-3.0 .. +3.0); 0 = off
+  std::string mode = "both";  // "both" | "bias" | "neurons"
+  int top_k = 512;            // top-K |cohen_d| neurons per concept when mode uses sparse neurons
+  int visit_min = 0;          // inclusive visit range filter
+  int visit_max = 71;         // inclusive visit range filter
+};
+
+struct SteeringConfig {
+  std::vector<SteeringLayerSpec> layers;
 };
 
 class Generator {
@@ -128,6 +144,9 @@ class Generator {
     return generate(prompt.ids, max_new_tokens, sampling, stop_ids, on_tokens);
   }
   virtual bool supports_images() const { return false; }
+  // Hot-swap live affect/concept steering vectors & sparse neuron gains (<0.1ms GPU upload, zero restart).
+  virtual void set_steering(const SteeringConfig& cfg) { (void)cfg; }
+  virtual SteeringConfig get_steering() const { return {}; }
 };
 
 std::unique_ptr<Generator> make_generator(const RuntimeOptions& options);  // the model (ingine_model)

@@ -61,6 +61,8 @@ struct PrefillHook {
   std::function<void(int l, int p, HookMatrix mat, const void* x, bool x_f32, const void* y, bool y_f32, int T,
                      int d_in, int d_out, cudaStream_t s)>
       on_linear;
+  // Called on `stream` immediately after each visit's post-MLP conv write y2 (fp32 [T, H]), before steering.
+  std::function<void(int visit, int l, int p, const float* y2, int T, int H, cudaStream_t s)> on_visit_out;
 };
 
 class Prefiller {

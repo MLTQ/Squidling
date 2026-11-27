@@ -266,6 +266,11 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     moe::moe_down(bf16m(b.act), m, static_cast<const int*>(b.idx.data), f32p(b.wts), ex.w2.data, ex.w2_scale.data,
                   f32p(ex.w2_factor), fmt, f32p(layer.mlp_conv), st.conv_mlp_at(v), f32m(b.y2),
                   history ? f32m(b.hist_mlp) + std::size_t(v) * m * H : nullptr, pdl, stream);
+    if (st.steer_flag.data) {
+      apply_steering(f32m(b.y2), m, H, f32p(st.steer_bias) + std::size_t(v) * H,
+                     f32p(st.steer_gain) + std::size_t(v) * H, static_cast<const std::int32_t*>(st.steer_flag.data),
+                     stream);
+    }
     prev_v = v;
   }
   // ---- final read; the same launch writes b.taps[:, 3] = b.xf

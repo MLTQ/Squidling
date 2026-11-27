@@ -16,6 +16,15 @@ namespace ingine::model {
 void f32_to_bf16_rows(const float* src, int rows, int cols, __nv_bfloat16* dst, std::int64_t dst_stride,
                       cudaStream_t stream);
 
+// Live CUDA-graph-safe affect/concept steering on post-MLP write y [rows, cols]:
+// if (*active_flag != 0) y[r, c] = y[r, c] * (1 + gain[c]) + bias[c].
+void apply_steering(float* y, int rows, int cols, const float* bias, const float* gain,
+                    const std::int32_t* active_flag, cudaStream_t stream);
+
+// Accumulates row-wise sum over rows [start_row, start_row + count) of y [T, H] into float out_sum [H]
+// for fast GPU activation pooling in capture_visits.
+void accum_rows_sum(const float* y, int start_row, int count, int cols, float* out_sum, cudaStream_t stream);
+
 // Requantizes an MXFP8 expert weight tensor [E, R, K] (F8_E4M3 codes + U8 E8M0 block-32 scales) into
 // Inkling-2-Mini's NVFP4 format (U8 packed E2M1 [E, R, K/2] + F8_E4M3 block-16 scales [E, R, K/16] +
 // FP32 per-expert outer factors [E]).

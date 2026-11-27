@@ -8,11 +8,13 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/safetensors.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "model/drafter.h"
 #include "model/es_engine.h"
 #include "model/fp_solve.h"
+#include "model/model_kernels.h"
 #include "model/prefill.h"
 #include "model/runtime.h"
 #include "model/spec.h"
@@ -83,6 +85,129 @@ class EngineGenerator final : public Generator {
   }
 
   int loop_passes() const { return rt_.loop_passes(); }
+
+  void set_steering(const SteeringConfig& cfg) override {
+    std::vector<float> bias(std::size_t(MAX_VISITS) * HIDDEN, 0.0f);
+    std::vector<float> gain(std::size_t(MAX_VISITS) * HIDDEN, 0.0f);
+    bool any_nonzero = false;
+
+    for (const auto& spec : cfg.layers) {
+      if (spec.path.empty() || std::abs(spec.strength) < 1e-6f) continue;
+      SafetensorsFile sf(spec.path);
+      const bool use_bias = (spec.mode == "both" || spec.mode == "bias");
+      const bool use_neurons = (spec.mode == "both" || spec.mode == "neurons");
+      const int v_lo = std::max(0, spec.visit_min);
+      const int v_hi = std::min(MAX_VISITS - 1, spec.visit_max);
+
+      std::vector<float> file_bias;
+      int bias_visits = 0;
+      if (const auto* t = sf.find("steer.bias")) {
+        if (t->shape.size() == 2 && t->shape[1] == HIDDEN && t->dtype == "F32") {
+          bias_visits = std::min(MAX_VISITS, int(t->shape[0]));
+          file_bias.resize(std::size_t(t->shape[0]) * HIDDEN);
+          sf.read(*t, file_bias.data());
+        }
+      }
+
+      std::vector<float> file_d;
+      int d_visits = 0;
+      if (const auto* t = sf.find("steer.cohen_d")) {
+        if (t->shape.size() == 2 && t->shape[1] == HIDDEN && t->dtype == "F32") {
+          d_visits = std::min(MAX_VISITS, int(t->shape[0]));
+          file_d.resize(std::size_t(t->shape[0]) * HIDDEN);
+          sf.read(*t, file_d.data());
+        }
+      }
+
+      if (use_bias && !file_bias.empty()) {
+        for (int v = v_lo; v <= std::min(v_hi, bias_visits - 1); ++v) {
+          for (int c = 0; c < HIDDEN; ++c) {
+            const float val = spec.strength * file_bias[std::size_t(v) * HIDDEN + c];
+            if (val != 0.0f) {
+              bias[std::size_t(v) * HIDDEN + c] += val;
+              any_nonzero = true;
+            }
+          }
+        }
+      }
+
+      if (use_neurons && !file_d.empty()) {
+        struct Cand {
+          float abs_d;
+          float d;
+          int v;
+          int c;
+        };
+        std::vector<Cand> cands;
+        const int lim_v = std::min(v_hi, d_visits - 1);
+        cands.reserve(std::size_t(std::max(0, lim_v - v_lo + 1)) * HIDDEN);
+        for (int v = v_lo; v <= lim_v; ++v) {
+          for (int c = 0; c < HIDDEN; ++c) {
+            const float dv = file_d[std::size_t(v) * HIDDEN + c];
+            const float ad = std::abs(dv);
+            if (ad > 0.25f) cands.push_back({ad, dv, v, c});
+          }
+        }
+        const int k = std::max(1, std::min(spec.top_k, int(cands.size())));
+        if (k < int(cands.size())) {
+          std::nth_element(cands.begin(), cands.begin() + k, cands.end(),
+                           [](const Cand& a, const Cand& b) { return a.abs_d > b.abs_d; });
+          cands.resize(k);
+        }
+        float max_d = 1e-6f;
+        for (const auto& cd : cands) max_d = std::max(max_d, cd.abs_d);
+        // When running in pure sparse "neurons" mode, rescale the selected top-K neurons' additive bias
+        // to partially preserve subspace energy (clamped to 2.8x for stability) so modulating only ~0.5%
+        // of neurons still exerts clear causal leverage without touching any non-affect channels.
+        float sparse_renorm = 1.0f;
+        if (!use_bias && !file_bias.empty()) {
+          double tot_sq = 0.0, sel_sq = 0.0;
+          for (int v = v_lo; v <= std::min(v_hi, bias_visits - 1); ++v) {
+            for (int c = 0; c < HIDDEN; ++c) {
+              const float bv = file_bias[std::size_t(v) * HIDDEN + c];
+              tot_sq += double(bv) * double(bv);
+            }
+          }
+          for (const auto& cd : cands) {
+            if (cd.v < bias_visits) {
+              const float bv = file_bias[std::size_t(cd.v) * HIDDEN + cd.c];
+              sel_sq += double(bv) * double(bv);
+            }
+          }
+          if (sel_sq > 1e-12 && tot_sq > sel_sq) {
+            sparse_renorm = float(std::min(2.8, std::sqrt(tot_sq / sel_sq)));
+          }
+        }
+        for (const auto& cd : cands) {
+          const std::size_t off = std::size_t(cd.v) * HIDDEN + cd.c;
+          const float norm_d = cd.abs_d / max_d;
+          const float sgn = cd.d >= 0.0f ? 1.0f : -1.0f;
+          // Targeted multiplicative neuron modulation (amplify positive affect neurons / suppress negative)
+          gain[off] += spec.strength * (use_bias ? 0.35f : 0.65f) * sgn * norm_d;
+          // In pure "neurons" mode, also apply energy-compensated sparse shift ONLY on the top-K neurons!
+          if (!use_bias && cd.v < bias_visits && !file_bias.empty()) {
+            bias[off] += spec.strength * sparse_renorm * file_bias[off];
+          }
+          any_nonzero = true;
+        }
+      }
+    }
+
+    // Clamp multiplicative gains to safe stability band [-0.85, +1.50]
+    for (float& g : gain) g = std::max(-0.85f, std::min(1.50f, g));
+
+    std::lock_guard<std::mutex> sl(steer_mutex_);
+    steer_cfg_ = cfg;
+    steer_bias_host_ = std::move(bias);
+    steer_gain_host_ = std::move(gain);
+    steer_active_host_ = any_nonzero ? 1 : 0;
+    steer_dirty_ = true;
+  }
+
+  SteeringConfig get_steering() const override {
+    std::lock_guard<std::mutex> sl(steer_mutex_);
+    return steer_cfg_;
+  }
 
   void prefill_with_hook(std::span<const std::int32_t> ids, const PrefillHook* hook, int* out_chunk_pos = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -169,6 +294,15 @@ class EngineGenerator final : public Generator {
     } else {
       park_budget_ = std::size_t(options.park_mb) << 20;
     }
+    if (!options.steering.empty() && std::abs(options.steering_strength) > 1e-6f) {
+      SteeringConfig sc;
+      SteeringLayerSpec sp;
+      sp.path = options.steering.string();
+      sp.strength = options.steering_strength;
+      sc.layers.push_back(std::move(sp));
+      set_steering(sc);
+      sync_steering_if_dirty();
+    }
     // parked conversations are best-effort: a device allocation that fails releases them and retries
     release_hook_ = add_release_hook([this] { return release_parked(); });
   }
@@ -203,6 +337,7 @@ class EngineGenerator final : public Generator {
     // Scheduler calls generate() on a worker thread whose default CUDA device is 0 (which may be the sidecar GPU
     // when CUDA_DEVICE_ORDER=PCI_BUS_ID). Always bind the thread to the primary GPU where Runtime lives!
     CUDA_CHECK(cudaSetDevice(device_));
+    sync_steering_if_dirty();
 
     auto t = std::chrono::steady_clock::now();
     try {
@@ -603,7 +738,35 @@ class EngineGenerator final : public Generator {
     return *static_cast<const std::int32_t*>(host_token_.data());
   }
 
+  void sync_steering_if_dirty() {
+    std::vector<float> b, g;
+    std::int32_t flag = 0;
+    {
+      std::lock_guard<std::mutex> sl(steer_mutex_);
+      if (!steer_dirty_) return;
+      b = steer_bias_host_;
+      g = steer_gain_host_;
+      flag = steer_active_host_;
+      steer_dirty_ = false;
+    }
+    State& st = rt_.state();
+    const cudaStream_t s = rt_.stream();
+    CUDA_CHECK(cudaMemcpyAsync(st.steer_bias.data, b.data(), b.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaMemcpyAsync(st.steer_gain.data, g.data(), g.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaMemcpyAsync(st.steer_flag.data, &flag, sizeof(std::int32_t), cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    // Re-prefill prompt suffix under the newly updated steering profile so cached turns reflect changes immediately.
+    forget_state();
+    parked_.clear();
+  }
+
   RuntimeOptions options_;
+  mutable std::mutex steer_mutex_;
+  SteeringConfig steer_cfg_;
+  std::vector<float> steer_bias_host_;
+  std::vector<float> steer_gain_host_;
+  std::int32_t steer_active_host_ = 0;
+  bool steer_dirty_ = false;
   std::unique_ptr<Runtime> runtime_;
   Runtime& rt_;
   Prefiller prefiller_;
@@ -1308,6 +1471,50 @@ class EsSessionImpl final : public EsSession {
     stats.mean_rel = stats.n_matrices > 0 ? sum_rel / double(stats.n_matrices) : 0.0;
     stats.sec = seconds_since(t0);
     return stats;
+  }
+
+  VisitCaptureResult capture_visit_means(const std::vector<VisitCaptureItem>& items) override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    const auto t0 = std::chrono::steady_clock::now();
+    const cudaStream_t s = gen_->runtime().stream();
+    const int nv = gen_->runtime().state().plan.num_visits;
+    const int N = int(items.size());
+    VisitCaptureResult res;
+    res.num_items = N;
+    res.num_visits = nv;
+    res.hidden_dim = HIDDEN;
+    res.means.assign(std::size_t(N) * nv * HIDDEN, 0.0f);
+    if (N == 0) return res;
+
+    DeviceBuffer d_sums(std::size_t(nv) * HIDDEN * sizeof(float));
+    std::vector<float> h_sums(std::size_t(nv) * HIDDEN);
+    int cur_start = 0, chunk_pos = 0, tok_count = 0;
+    PrefillHook hook;
+    hook.on_visit_out = [&](int visit, int, int, const float* y2, int T, int H, cudaStream_t st) {
+      if (visit < 0 || visit >= nv) return;
+      const int g_lo = std::max(chunk_pos, cur_start);
+      const int g_hi = chunk_pos + T;
+      if (g_lo >= g_hi) return;
+      const int local_start = g_lo - chunk_pos;
+      const int cnt = g_hi - g_lo;
+      if (visit == 0) tok_count += cnt;
+      accum_rows_sum(y2, local_start, cnt, H, static_cast<float*>(d_sums.p) + std::size_t(visit) * HIDDEN, st);
+    };
+
+    for (int i = 0; i < N; ++i) {
+      if (items[i].ids.empty()) continue;
+      cur_start = std::max(0, std::min(items[i].start_pos, int(items[i].ids.size()) - 1));
+      tok_count = 0;
+      CUDA_CHECK(cudaMemsetAsync(d_sums.p, 0, d_sums.bytes, s));
+      gen_->prefill_with_hook(items[i].ids, &hook, &chunk_pos);
+      CUDA_CHECK(cudaMemcpyAsync(h_sums.data(), d_sums.p, d_sums.bytes, cudaMemcpyDeviceToHost, s));
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      const float inv = tok_count > 0 ? (1.0f / float(tok_count)) : 0.0f;
+      float* dst = res.means.data() + std::size_t(i) * nv * HIDDEN;
+      for (std::size_t j = 0; j < h_sums.size(); ++j) dst[j] = h_sums[j] * inv;
+    }
+    res.sec = seconds_since(t0);
+    return res;
   }
 
   double score_nll(std::span<const std::int32_t> prompt_ids, std::span<const std::int32_t> target_ids) override {

@@ -300,6 +300,10 @@ struct State {
   Tensor k_full, v_full;      // bf16, fp8 e4m3, TQ4, or LoopDelta-TQ (mixed TQ4+LD2)
   Tensor conv_k, conv_v;      // fp32 [48, 3, 1024] previous 3 key/value conv inputs (oldest first)
   Tensor conv_attn, conv_mlp; // fp32 [48, 3, H]
+  // Persistent live affect/concept steering buffers (pointers never move -> 100% CUDA-graph safe, <0.05ms update).
+  Tensor steer_bias;          // fp32 [MAX_VISITS, H]
+  Tensor steer_gain;          // fp32 [MAX_VISITS, H]
+  Tensor steer_flag;          // int32 [1] (0 = neutral fast-exit, 1 = active)
   int length = 0;             // tokens in the context (host copy; decode steps do not advance it)
 
   std::vector<DeviceBuffer> storage;

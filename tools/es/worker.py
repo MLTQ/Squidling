@@ -307,6 +307,31 @@ class SquidlingEsWorker:
             "layer_hi": int(layer_hi),
         })
 
+    def capture_visits(
+        self,
+        items: list[dict[str, Any]],
+        out_bin: str | Path,
+        *,
+        system: str = "",
+        effort: str = "none",
+        enable_thinking: bool = False,
+    ) -> dict[str, Any]:
+        return self._call({
+            "cmd": "capture_visits",
+            "items": items,
+            "out_bin": str(out_bin),
+            "system": system,
+            "effort": effort,
+            "enable_thinking": bool(enable_thinking),
+        })
+
+    def set_steering(self, layers: list[dict[str, Any]] | None = None, *, clear: bool = False) -> dict[str, Any]:
+        return self._call({
+            "cmd": "set_steering",
+            "clear": bool(clear),
+            "layers": layers or [],
+        })
+
     def close(self) -> None:
         if self.proc.poll() is None:
             try:

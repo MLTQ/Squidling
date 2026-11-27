@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { AffectLab } from './components/AffectLab';
 import { ChatLab } from './components/ChatLab';
 import { EngineDeck } from './components/EngineDeck';
 import { RsiStudio } from './components/RsiStudio';
@@ -6,6 +7,7 @@ import { SurprisalSphere } from './components/SurprisalSphere';
 import { TapOscilloscope } from './components/TapOscilloscope';
 import { TopBar, type DeckTab } from './components/TopBar';
 import type {
+  AffectProfile,
   DeckStatus,
   OverlayItem,
   PresetItem,
@@ -43,6 +45,7 @@ export const App: React.FC = () => {
   const [presets, setPresets] = useState<PresetItem[]>([]);
   const [overlays, setOverlays] = useState<OverlayItem[]>([]);
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [affectProfiles, setAffectProfiles] = useState<AffectProfile[]>([]);
   const [draftConfig, setDraftConfig] = useState<ServeConfig>(FALLBACK_CONFIG);
   const [configInitialized, setConfigInitialized] = useState(false);
 
@@ -53,11 +56,12 @@ export const App: React.FC = () => {
 
   const fetchAll = useCallback(async () => {
     try {
-      const [stR, prR, ovR, skR] = await Promise.all([
+      const [stR, prR, ovR, skR, afR] = await Promise.all([
         fetch('/api/status'),
         fetch('/api/presets'),
         fetch('/api/overlays'),
         fetch('/api/skills'),
+        fetch('/api/steering/list'),
       ]);
       if (stR.ok) {
         const st: DeckStatus = await stR.json();
@@ -71,6 +75,7 @@ export const App: React.FC = () => {
       if (prR.ok) setPresets(await prR.json());
       if (ovR.ok) setOverlays(await ovR.json());
       if (skR.ok) setSkills(await skR.json());
+      if (afR.ok) setAffectProfiles(await afR.json());
     } catch {
       // ignore transient network errors
     }
@@ -154,6 +159,15 @@ export const App: React.FC = () => {
             status={status}
             latestTokenEvent={latestTokenEvent}
             latestTap={latestTap}
+            onGoToEngine={() => setTab('engine')}
+          />
+        </div>
+
+        <div className={tab === 'affect' ? '' : 'hidden'}>
+          <AffectLab
+            status={status}
+            profiles={affectProfiles}
+            onRefresh={fetchAll}
             onGoToEngine={() => setTab('engine')}
           />
         </div>

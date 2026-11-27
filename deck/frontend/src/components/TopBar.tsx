@@ -1,8 +1,8 @@
 import React from 'react';
-import { Activity, Cpu, Dna, MessageSquare, Radio, Sliders } from 'lucide-react';
+import { Activity, Cpu, Dna, MessageSquare, Radio, Sliders, Sparkles } from 'lucide-react';
 import type { DeckStatus } from '../types';
 
-export type DeckTab = 'chat' | 'engine' | 'scope' | 'rsi';
+export type DeckTab = 'chat' | 'affect' | 'engine' | 'scope' | 'rsi';
 
 interface TopBarProps {
   tab: DeckTab;
@@ -21,6 +21,7 @@ export const TopBar: React.FC<TopBarProps> = ({ tab, onTabChange, status, wsConn
 
   const navItems: { id: DeckTab; label: string; icon: React.ReactNode }[] = [
     { id: 'chat', label: 'Chat Lab', icon: <MessageSquare className="w-3.5 h-3.5" /> },
+    { id: 'affect', label: 'Affect Lab', icon: <Sparkles className="w-3.5 h-3.5" /> },
     { id: 'engine', label: 'Engine Deck', icon: <Sliders className="w-3.5 h-3.5" /> },
     { id: 'scope', label: 'Neural Scope', icon: <Activity className="w-3.5 h-3.5" /> },
     { id: 'rsi', label: 'RSI Studio', icon: <Dna className="w-3.5 h-3.5" /> },

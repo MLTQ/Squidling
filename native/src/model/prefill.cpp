@@ -8,6 +8,7 @@
 // The mixes and the embedding are ModelCore's decode kernels (per-row CTAs, any row count). Ablation of the
 // attention / MLP writes happens inside the mixes that consume them, as in the decode step.
 #include "model/prefill.h"
+#include "model/model_kernels.h"
 
 #include "core/device.h"
 #include "ingine/generator.h"
@@ -382,6 +383,11 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     pk::moe_combine(down_, wts_, T, moe_sum_, s);
     pk::static_conv(moe_sum_, H, T, H, f32p(layer.mlp_conv), st.conv_mlp_at(v), y2_, s);
     pk::conv_state_update(st.conv_mlp_at(v), moe_sum_, H, T, H, s);
+    if (hook && hook->on_visit_out) hook->on_visit_out(v, l, p, y2_, T, H, s);
+    if (st.steer_flag.data) {
+      apply_steering(y2_, T, H, f32p(st.steer_bias) + std::size_t(v) * H, f32p(st.steer_gain) + std::size_t(v) * H,
+                     static_cast<const std::int32_t*>(st.steer_flag.data), s);
+    }
     prev_v = v;
   }
 

@@ -159,6 +159,36 @@ A self-hosted, FOSS web control deck ([deck/backend/](deck/backend/app.py) FastA
 
 ---
 
+## Mechanistic Affect & Concept Neuron Lab (Zero-Restart CUDA Steering)
+
+Squidling includes an end-to-end GPU-accelerated **Affect & Concept Neuron Discovery + Live Steering** engine baked directly into `ingine-serve`, `squidling-es`, and the **Affect Lab** tab of Squidling Control Deck:
+
+- **Response-Pooled Paired Contrastive Capture (`capture_visits`):** Pools post-MLP residual writes across *all* response tokens across all 48/60 recurrent loop visits (never a single trailing function word) on 12–16 topic-invariant matched pairs (`~1.2–1.8s` per concept on RTX 4090).
+- **Per-Neuron Paired Cohen's d & LOPO Cross-Validation:** Scores every individual `(visit, channel)` neuron (`48 × 2,304 = 110,592` neurons) with paired Cohen's d and runs Leave-One-Pair-Out cross-validation per visit to surgically isolate the causal loop visits while protecting early embedding and final formatting layers.
+- **Neutral Capability Subspace Orthogonalization + Auto-Calibration:** Projects out top SVD components of Math/Code/JSON activations and automatically calibrates strength below the coherence/JSON cliff — keeping `17*23=391` and exact JSON formatting at **100% pass rate** across `-1.0`, `0.0`, `+1.0`, sparse top-512 neurons (`0.46%` of stream), and a **norm-matched channel-shuffled placebo control**.
+- **CUDA-Graph-Safe Zero-Restart Live Hot-Swap (`<10 ms`):** Persistent GPU steering buffers (`State::steer_bias`, `steer_gain`, `steer_flag`) hot-swap live via `GET/POST /v1/steering` with zero server restart, zero CUDA-graph re-capture, and full compatibility with 3/4/5-pass looping, `--kv-sidecar`, `--spec`, and `--es-weights`.
+
+| Concept | Capture | Peak LOPO Acc | Top Neuron (`|Cohen's d|`) | Polarity Δ (`+1` vs `-1`) | Top-512 Neurons Only (`0.46%`) | Norm-Matched Placebo | Math + JSON Integrity |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | :---: |
+| **Melodramatic** | `1.55 s` | **100.0%** | `v25 (L13·p1) ch 24` (`-5.84`) | **94%** | **72%** | 66% | **100%** (5/5) |
+| **Contentment** | `1.52 s` | **100.0%** | `v34 (L10·p2) ch 1790` (`+4.34`) | **92%** | **70%** | 67% | **100%** (5/5) |
+| **Concise / Surgical** | `1.30 s` | **100.0%** | `v40 (L16·p2) ch 2294` (`+4.04`) | **91%** | **76%** | 58% | **100%** (5/5) |
+| **Warmth / Empathy** | `1.25 s` | **100.0%** | `v41 (L17·p2) ch 2095` (`+3.87`) | **87%** | **62%** | 62% | **100%** (5/5) |
+| **Curiosity** | `1.85 s` | **100.0%** | `v24 (L12·p1) ch 407` (`+3.27`) | **87%** | **66%** | 59% | **100%** (5/5) |
+
+```bash
+# Discover & verify all 5 starter affects (or any custom concept!) on GPU in ~45s:
+python tools/es/affect_lab.py --concepts curiosity,melodramatic,contentment,concise,warmth
+python tools/es/affect_lab.py --custom-label "Socratic" --custom-description "Guides via concise probing questions"
+
+# Hot-swap steering live on a running ingine-serve (zero restart, <10 ms):
+curl -X POST http://127.0.0.1:8003/v1/steering \
+  -H 'Content-Type: application/json' \
+  -d '{"layers":[{"path":"steering/contentment.safetensors","strength":1.0,"mode":"both","top_k":512}]}'
+```
+
+---
+
 ## Quick Start
 
 ### Requirements

@@ -198,6 +198,160 @@ async def api_rsi_logs() -> list[dict[str, Any]]:
     return list(pm.rsi.logs)
 
 
+# ── Live Affect & Concept Neuron Steering Lab ──────────────────────────────────────────────────────
+
+def _load_steering_profiles() -> list[dict[str, Any]]:
+    sdir = REPO_DIR / "steering"
+    if not sdir.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for jp in sorted(sdir.glob("*.json")):
+        try:
+            data = json.loads(jp.read_text(encoding="utf-8"))
+            sf = Path(data.get("safetensors_path", ""))
+            if not sf.exists():
+                sf = jp.with_suffix(".safetensors")
+            if not sf.exists():
+                continue
+            data["safetensors_path"] = str(sf)
+            data["rel_path"] = str(sf.relative_to(REPO_DIR)) if sf.is_relative_to(REPO_DIR) else str(sf)
+            data["file_kb"] = round(sf.stat().st_size / 1024.0, 1)
+            out.append(data)
+        except Exception:
+            continue
+    return out
+
+
+@app.get("/api/steering/list")
+async def api_steering_list() -> list[dict[str, Any]]:
+    return _load_steering_profiles()
+
+
+@app.get("/api/steering/active")
+async def api_steering_active() -> dict[str, Any]:
+    url = f"{pm.serve_url()}/v1/steering"
+    try:
+        async with httpx.AsyncClient(timeout=2.5) as client:
+            r = await client.get(url)
+            if r.status_code == 200:
+                return r.json()
+    except Exception:
+        pass
+    return {"active": False, "layers": [], "offline": True}
+
+
+@app.post("/api/steering/apply")
+async def api_steering_apply(body: dict[str, Any]) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if body.get("clear"):
+        payload["clear"] = True
+    else:
+        layers = []
+        for lay in body.get("layers", []):
+            p = str(lay.get("path", "")).strip()
+            if not p:
+                continue
+            pp = Path(p)
+            resolved = str(pp if pp.is_absolute() else (REPO_DIR / pp))
+            layers.append({
+                "path": resolved,
+                "strength": float(lay.get("strength", 0.0)),
+                "mode": str(lay.get("mode", "both")),
+                "top_k": int(lay.get("top_k", 512)),
+                "visit_min": int(lay.get("visit_min", 0)),
+                "visit_max": int(lay.get("visit_max", 71)),
+            })
+        payload["layers"] = layers
+    url = f"{pm.serve_url()}/v1/steering"
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.post(url, json=payload)
+            if r.status_code != 200:
+                raise HTTPException(status_code=r.status_code, detail=r.text)
+            res = r.json()
+            res["apply_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            return res
+    except HTTPException:
+        raise
+    except httpx.ConnectError:
+        raise HTTPException(status_code=503, detail="ingine-serve is offline. Start it in Engine Deck to steer live.")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/steering/probe")
+async def api_steering_probe(body: dict[str, Any]) -> dict[str, Any]:
+    """Runs an instant live -strength / neutral / +strength (+ optional sparse neurons) A/B comparison on ingine-serve."""
+    prompt = str(body.get("prompt", "")).strip()
+    path = str(body.get("path", "")).strip()
+    strength = abs(float(body.get("strength", 1.0)))
+    mode = str(body.get("mode", "both"))
+    top_k = int(body.get("top_k", 512))
+    max_tokens = max(24, min(256, int(body.get("max_tokens", 120))))
+    if not prompt or not path:
+        raise HTTPException(status_code=400, detail="prompt and path are required")
+    pp = Path(path)
+    resolved = str(pp if pp.is_absolute() else (REPO_DIR / pp))
+    steer_url = f"{pm.serve_url()}/v1/steering"
+    chat_url = f"{pm.serve_url()}/v1/chat/completions"
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0)) as client:
+        # Save current active steering mix to restore after probe
+        prev_cfg: dict[str, Any] = {"clear": True}
+        try:
+            r_prev = await client.get(steer_url)
+            if r_prev.status_code == 200:
+                pj = r_prev.json()
+                prev_cfg = {"layers": pj.get("layers", [])} if pj.get("layers") else {"clear": True}
+        except httpx.ConnectError:
+            raise HTTPException(status_code=503, detail="ingine-serve is offline. Start the engine first.")
+
+        results: dict[str, Any] = {}
+        conds = [
+            ("less", {"layers": [{"path": resolved, "strength": -strength, "mode": mode, "top_k": top_k}]}),
+            ("neutral", {"clear": True}),
+            ("more", {"layers": [{"path": resolved, "strength": strength, "mode": mode, "top_k": top_k}]}),
+            ("neurons", {"layers": [{"path": resolved, "strength": strength, "mode": "neurons", "top_k": top_k}]}),
+        ]
+        try:
+            for cname, spayload in conds:
+                t0 = time.perf_counter()
+                sr = await client.post(steer_url, json=spayload)
+                if sr.status_code != 200:
+                    raise HTTPException(status_code=sr.status_code, detail=sr.text)
+                cr = await client.post(
+                    chat_url,
+                    json={
+                        "model": "Inkling-2-Mini",
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.0,
+                        "max_tokens": max_tokens,
+                        "stream": False,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                if cr.status_code != 200:
+                    raise HTTPException(status_code=cr.status_code, detail=cr.text)
+                cj = cr.json()
+                txt = (cj.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+                results[cname] = {"text": txt, "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+        finally:
+            try:
+                await client.post(steer_url, json=prev_cfg)
+            except Exception:
+                pass
+    return {"prompt": prompt, "strength": strength, "mode": mode, "top_k": top_k, "results": results}
+
+
+@app.post("/api/steering/discover")
+async def api_steering_discover(cfg: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return await pm.start_affect_discovery(cfg)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.post("/api/chat/stream")
 async def api_chat_stream(request: Request):
     """Proxies SSE streaming chat completions to ingine-serve while emitting live Surprisal Sphere telemetry."""

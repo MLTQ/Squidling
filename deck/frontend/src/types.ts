@@ -148,3 +148,77 @@ export interface LogLine {
   stream: string;
   line: string;
 }
+
+export interface AffectNeuron {
+  visit: number;
+  layer: number;
+  pass: number;
+  channel: number;
+  cohen_d: number;
+  weighted_d: number;
+  bias: number;
+}
+
+export interface AffectVisitStat {
+  visit: number;
+  layer: number;
+  pass: number;
+  eligible: boolean;
+  lopo_acc: number;
+  lopo_snr: number;
+  diff_norm: number;
+  base_rms: number;
+  max_cohen_d: number;
+  weight: number;
+}
+
+export interface AffectProfile {
+  slug: string;
+  label: string;
+  opposite: string;
+  description: string;
+  safetensors_path: string;
+  rel_path: string;
+  file_kb?: number;
+  created_at: number;
+  loop_passes: number;
+  num_visits: number;
+  num_pairs: number;
+  capture_sec: number;
+  active_visits: number;
+  calibrated_scale?: number;
+  mean_lopo_acc: number;
+  peak_lopo_acc: number;
+  top_neurons: AffectNeuron[];
+  visit_stats: AffectVisitStat[];
+  verification?: {
+    calibrated_scale?: number;
+    integrity_ok?: Record<string, boolean>;
+    changed_more?: string;
+    changed_less?: string;
+    changed_neurons?: string;
+    shift_more?: number;
+    shift_less?: number;
+    shift_neurons?: number;
+    shift_placebo?: number;
+    polarity_sep?: number;
+    top_k_neurons?: number;
+    samples?: Array<{
+      prompt: string;
+      less?: string;
+      neutral?: string;
+      more?: string;
+      neurons_only?: string;
+      placebo?: string;
+    }>;
+  };
+}
+
+export interface ActiveSteeringLayer {
+  path: string;
+  strength: number;
+  mode: 'both' | 'bias' | 'neurons';
+  top_k: number;
+  visit_min?: number;
+  visit_max?: number;
+}

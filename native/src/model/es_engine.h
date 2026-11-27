@@ -197,6 +197,20 @@ class EsSession {
                                              const std::vector<std::vector<std::int32_t>>& keep_prompts,
                                              float lam_keep, float ridge_frac, float max_rel, int layer_lo,
                                              int layer_hi) = 0;
+  // GPU activation capture for Affect Neuron & Concept Vector Discovery:
+  // Pools post-MLP write y2 across response tokens [start_pos .. len-1] at every visit v.
+  struct VisitCaptureItem {
+    std::vector<std::int32_t> ids;
+    int start_pos = 0;
+  };
+  struct VisitCaptureResult {
+    int num_items = 0;
+    int num_visits = 0;
+    int hidden_dim = 0;
+    std::vector<float> means;  // flat [num_items, num_visits, hidden_dim]
+    double sec = 0.0;
+  };
+  virtual VisitCaptureResult capture_visit_means(const std::vector<VisitCaptureItem>& items) = 0;
   // Exact forward-pass mean NLL of target_ids given prompt_ids (no decode steps needed).
   virtual double score_nll(std::span<const std::int32_t> prompt_ids, std::span<const std::int32_t> target_ids) = 0;
   // Captures base-model logits on trailing positions of each prompt (stored in host RAM, 0 permanent VRAM).

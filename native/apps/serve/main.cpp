@@ -66,7 +66,8 @@ ingine::model::Sampling generation_defaults(const std::filesystem::path& model_d
 
 int main(int argc, char** argv) {
   std::string model_dir, host = "127.0.0.1", ablation, es_weights, backend = "fast", model_id, log_level = "INFO",
-              tap_socket;
+              tap_socket, steering;
+  double steering_strength = 0.0;
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1, prefill_chunk = 3072,
       draft_ctx = 65536, experts_fp4 = 0, loop_passes = 3;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false,
@@ -90,6 +91,9 @@ int main(int argc, char** argv) {
             &loop_passes);
   ap.option("--tap-socket", "", "AF_UNIX SOCK_DGRAM path to stream live 4-depth residual taps (off when empty)",
             &tap_socket);
+  ap.option("--steering", "", "optional initial affect/concept steering vector (.safetensors)", &steering);
+  ap.option("--steering-strength", "", "initial signed steering strength (0 = off; live hot-swap via POST /v1/steering)",
+            &steering_strength);
   ap.option("--max-ctx", "", "positions held by the full-attention caches", &max_ctx);
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
   ap.flag("--dense-fp8", "FP8 E4M3 dense projections and head (row scales)", &dense_fp8);
@@ -181,6 +185,8 @@ int main(int argc, char** argv) {
       options.park_mb = park_mb;
       options.vision = !no_vision;
       options.tap_socket = tap_socket;
+      options.steering = steering;
+      options.steering_strength = float(steering_strength);
       generator = ingine::model::make_generator(options);
 #else
       log.critical("--engine: this ingine-serve was built without ingine_model (src/model)");
