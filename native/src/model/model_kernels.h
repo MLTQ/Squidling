@@ -30,6 +30,8 @@ struct StatePtrs {
   __nv_bfloat16* k_ring;
   __nv_bfloat16* v_ring;
   std::int64_t* ring_pos;
+  int num_visits = NUM_VISITS;
+  int num_sliding = NUM_SLIDING_VISITS;
 };
 inline constexpr int CONV_COLS[4] = {KV_DIM, KV_DIM, HIDDEN, HIDDEN};
 inline constexpr int CONV_ROW_FLOATS = 2 * KV_DIM + 2 * HIDDEN;  // one row of all four conv states per visit

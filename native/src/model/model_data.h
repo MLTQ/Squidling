@@ -31,7 +31,10 @@ inline constexpr int D_REL = 16, REL_EXTENT = 1024, WINDOW = 1024;
 inline constexpr int INTER = 1152, EXPERTS = 128, TOP_K = 8;
 inline constexpr int CONV_K = 4;
 inline constexpr int LAYERS = 24, BLOCK = 6;
-inline constexpr int LOOP_START = 6, LOOP_END = 18, PASSES = 3;
+inline constexpr int LOOP_START = 6, LOOP_END = 18, PASSES = 3, MAX_PASSES = 5;
+inline constexpr int MAX_VISITS = 6 + (LOOP_END - LOOP_START) * MAX_PASSES + 6;  // 72
+inline constexpr int MAX_FULL_VISITS = 1 + 2 * MAX_PASSES + 1;                    // 12
+inline constexpr int MAX_SLIDING_VISITS = MAX_VISITS - MAX_FULL_VISITS;           // 60
 inline constexpr int VOCAB = 201024, UNPADDED_VOCAB = 200058;
 inline constexpr int GATE_RANK = 64;
 inline constexpr float EPS = 1e-6f;
@@ -88,6 +91,53 @@ inline constexpr std::array<int, NUM_VISITS> FULL_INDEX = [] {
 // model.TAP_VISITS: DSpark features = the partial block entering these visits, then the final normed hidden
 inline constexpr std::array<int, 3> TAP_VISITS = {5, 23, 41};
 inline constexpr int NUM_TAPS = 4;
+
+// Runtime visit plan parameterized by `loop_passes` in [3, MAX_PASSES].
+struct LoopPlan {
+  int num_passes = PASSES;
+  int num_visits = NUM_VISITS;
+  int num_full_visits = NUM_FULL_VISITS;
+  int num_sliding_visits = NUM_SLIDING_VISITS;
+  std::array<Visit, MAX_VISITS> visits{};
+  std::array<int, MAX_VISITS> ring_index{};
+  std::array<int, MAX_VISITS> full_index{};
+  std::array<int, MAX_VISITS> abl_visit{};  // maps visit v -> 3-pass ablation row in [0, 48)
+  std::array<int, MAX_FULL_VISITS> full_anchor{};
+  std::array<int, 3> tap_visits = TAP_VISITS;
+};
+
+inline LoopPlan make_loop_plan(int loop_passes) {
+  LoopPlan plan;
+  plan.num_passes = loop_passes;
+  int v = 0, r = 0, f = 0;
+  auto push = [&](int l, int p, int abl_v) {
+    plan.visits[v] = {l, p};
+    plan.abl_visit[v] = abl_v;
+    if (is_full_layer(l)) {
+      plan.ring_index[v] = -1;
+      plan.full_index[v] = f;
+      if (l == 11 && p > 0) plan.full_anchor[f] = 1;       // pass-0 L11 anchor
+      else if (l == 17 && p > 0) plan.full_anchor[f] = 2;  // pass-0 L17 anchor
+      else plan.full_anchor[f] = -1;
+      ++f;
+    } else {
+      plan.ring_index[v] = r++;
+      plan.full_index[v] = -1;
+    }
+    ++v;
+  };
+  for (int l = 0; l < LOOP_START; ++l) push(l, 0, l);
+  for (int p = 0; p < loop_passes; ++p) {
+    const int abl_p = p < PASSES ? p : (PASSES - 1);
+    for (int l = LOOP_START; l < LOOP_END; ++l) push(l, p, LOOP_START + abl_p * (LOOP_END - LOOP_START) + (l - LOOP_START));
+  }
+  for (int l = LOOP_END; l < LAYERS; ++l) push(l, 0, LOOP_START + PASSES * (LOOP_END - LOOP_START) + (l - LOOP_END));
+  plan.num_visits = v;
+  plan.num_full_visits = f;
+  plan.num_sliding_visits = r;
+  plan.tap_visits = {5, 6 + 12 + 5, 6 + (loop_passes - 1) * 12 + 11};
+  return plan;
+}
 
 // ----------------------------------------------------------------------------- fast.py projection layout
 
@@ -236,14 +286,15 @@ struct Ablation {
 
 // model.State: per-request caches.
 struct State {
+  LoopPlan plan = make_loop_plan(PASSES);
   int max_ctx = 0;
   bool kv_fp8 = false;
   bool kv_tq4 = false;
   bool kv_loopdelta = false;
   bool kv_sidecar = false;
   std::shared_ptr<kernels::sidecar::Sidecar> sidecar;  // non-null when kv_sidecar=true (full KV lives on secondary GPU)
-  std::array<std::size_t, NUM_FULL_VISITS> full_off{};        // byte offset of visit fi inside k_full / v_full
-  std::array<std::size_t, NUM_FULL_VISITS> full_row_bytes{};  // bytes per token row for visit fi
+  std::array<std::size_t, MAX_FULL_VISITS> full_off{};        // byte offset of visit fi inside k_full / v_full
+  std::array<std::size_t, MAX_FULL_VISITS> full_row_bytes{};  // bytes per token row for visit fi
   Tensor k_ring, v_ring;      // bf16 [40, 1024, 8, 128] (sliding visits, RING_INDEX)
   Tensor ring_pos;            // int64 [40, 1024], absolute position per slot, -1 = empty
   Tensor k_full, v_full;      // bf16, fp8 e4m3, TQ4, or LoopDelta-TQ (mixed TQ4+LD2)
@@ -272,9 +323,10 @@ struct State {
 //   E[p] = hidden after layer 17 in pass p (E[2] is also the block entering layer 18).
 struct Buffers {
   int m = 0;
-  Tensor token;                     // int64 [m] input token ids (read by embed)
-  Tensor B0, B1;                    // fp32 [m, H]
-  std::array<Tensor, PASSES> B2, E; // fp32 [m, H]
+  int num_passes = PASSES;
+  Tensor token;                         // int64 [m] input token ids (read by embed)
+  Tensor B0, B1;                        // fp32 [m, H]
+  std::array<Tensor, MAX_PASSES> B2, E; // fp32 [m, H]
   Tensor hid, part, y, y2;          // fp32 [m, H]
   Tensor xin;                       // bf16 [3, m, H]
   Tensor mixf;                      // fp32 [3, m, H]

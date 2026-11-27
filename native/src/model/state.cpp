@@ -42,28 +42,36 @@ Tensor State::v_full_at(int full) const {
   return rm(ptr<char>(v_full) + std::size_t(full) * max_ctx * KV_DIM * es, v_full.dtype, {max_ctx, KV_HEADS, HEAD_DIM});
 }
 
-State make_state(int max_ctx, bool kv_fp8, bool kv_tq4, bool kv_loopdelta, bool kv_sidecar) {
+State make_state(int max_ctx, bool kv_fp8, bool kv_tq4, bool kv_loopdelta, bool kv_sidecar, int loop_passes) {
   // the attention kernel keeps positions in int32 and caps full caches at 2^30 rows
   if (max_ctx < 1 || max_ctx > (1 << 30)) throw std::invalid_argument("max_ctx must be in 1..2^30");
+  if (loop_passes < 1 || loop_passes > MAX_PASSES)
+    throw std::invalid_argument("loop_passes must be in 1.." + std::to_string(MAX_PASSES));
   if (int(kv_fp8) + int(kv_tq4) + int(kv_loopdelta) > 1)
     throw std::invalid_argument("kv_fp8, kv_tq4 and kv_loopdelta are mutually exclusive");
   if (kv_sidecar && kv_fp8)
     throw std::invalid_argument("kv_sidecar supports TQ4 (--kv-tq4) or LoopDelta-TQ (--kv-loopdelta), not --kv-fp8");
+  if (kv_sidecar && loop_passes != PASSES)
+    throw std::invalid_argument("kv_sidecar currently supports loop_passes=3; omit --kv-sidecar for 4/5-pass looping");
   if (kv_sidecar && !kv_tq4 && !kv_loopdelta) kv_loopdelta = true;  // default sidecar format: LoopDelta-TQ (6.375 KiB/tok)
   State st;
+  st.plan = make_loop_plan(loop_passes);
   st.max_ctx = max_ctx;
   st.kv_fp8 = kv_fp8;
   st.kv_tq4 = kv_tq4;
   st.kv_loopdelta = kv_loopdelta;
   st.kv_sidecar = kv_sidecar;
-  st.k_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
-  st.v_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
-  st.ring_pos = zeros(st.storage, DType::I64, {NUM_SLIDING_VISITS, WINDOW});
+  const int nv = st.plan.num_visits;
+  const int nf = st.plan.num_full_visits;
+  const int ns = st.plan.num_sliding_visits;
+  st.k_ring = zeros(st.storage, DType::BF16, {ns, WINDOW, KV_HEADS, HEAD_DIM});
+  st.v_ring = zeros(st.storage, DType::BF16, {ns, WINDOW, KV_HEADS, HEAD_DIM});
+  st.ring_pos = zeros(st.storage, DType::I64, {ns, WINDOW});
   CUDA_CHECK(cudaMemset(st.ring_pos.data, 0xff, st.storage.back().bytes));  // -1
   std::size_t total_full_bytes = 0;
-  for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+  for (int fi = 0; fi < nf; ++fi) {
     st.full_off[fi] = total_full_bytes;
-    if (kv_loopdelta) st.full_row_bytes[fi] = FULL_ANCHOR[fi] >= 0 ? LD2_ROW_BYTES : TQ4_ROW_BYTES;
+    if (kv_loopdelta) st.full_row_bytes[fi] = st.plan.full_anchor[fi] >= 0 ? LD2_ROW_BYTES : TQ4_ROW_BYTES;
     else if (kv_tq4) st.full_row_bytes[fi] = TQ4_ROW_BYTES;
     else st.full_row_bytes[fi] = std::size_t(KV_DIM) * (kv_fp8 ? 1 : 2);
     total_full_bytes += std::size_t(max_ctx) * st.full_row_bytes[fi];
@@ -79,13 +87,13 @@ State make_state(int max_ctx, bool kv_fp8, bool kv_tq4, bool kv_loopdelta, bool 
     st.v_full = rm(st.storage.back().p, DType::U8, {static_cast<std::int32_t>(total_full_bytes)});
   } else {
     const DType full = kv_fp8 ? DType::FP8_E4M3FN : DType::BF16;
-    st.k_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, KV_HEADS, HEAD_DIM});
-    st.v_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, KV_HEADS, HEAD_DIM});
+    st.k_full = zeros(st.storage, full, {nf, max_ctx, KV_HEADS, HEAD_DIM});
+    st.v_full = zeros(st.storage, full, {nf, max_ctx, KV_HEADS, HEAD_DIM});
   }
-  st.conv_k = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, KV_DIM});
-  st.conv_v = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, KV_DIM});
-  st.conv_attn = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, HIDDEN});
-  st.conv_mlp = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, HIDDEN});
+  st.conv_k = zeros(st.storage, DType::FP32, {nv, CONV_K - 1, KV_DIM});
+  st.conv_v = zeros(st.storage, DType::FP32, {nv, CONV_K - 1, KV_DIM});
+  st.conv_attn = zeros(st.storage, DType::FP32, {nv, CONV_K - 1, HIDDEN});
+  st.conv_mlp = zeros(st.storage, DType::FP32, {nv, CONV_K - 1, HIDDEN});
   st.length = 0;
   return st;
 }
@@ -97,16 +105,20 @@ void reset_state(State& st, cudaStream_t stream) {
   st.length = 0;
 }
 
-Buffers make_buffers(int m) {
+Buffers make_buffers(int m, int loop_passes) {
   if (m < 1 || m > 8) throw std::invalid_argument("call width must be in 1..8");
+  if (loop_passes < 1 || loop_passes > MAX_PASSES)
+    throw std::invalid_argument("loop_passes must be in 1.." + std::to_string(MAX_PASSES));
   Buffers b;
   b.m = m;
+  b.num_passes = loop_passes;
+  const int nv = make_loop_plan(loop_passes).num_visits;
   auto& s = b.storage;
   const int H = HIDDEN;
   b.token = zeros(s, DType::I64, {m});
   b.B0 = zeros(s, DType::FP32, {m, H});
   b.B1 = zeros(s, DType::FP32, {m, H});
-  for (int p = 0; p < PASSES; ++p) {
+  for (int p = 0; p < loop_passes; ++p) {
     b.B2[p] = zeros(s, DType::FP32, {m, H});
     b.E[p] = zeros(s, DType::FP32, {m, H});
   }
@@ -128,20 +140,21 @@ Buffers make_buffers(int m) {
   b.xf = zeros(s, DType::BF16, {1, m, H});
   b.logits = zeros(s, DType::FP32, {m, UNPADDED_VOCAB});
   b.taps = zeros(s, DType::BF16, {m, NUM_TAPS, H});
-  b.hist_attn = zeros(s, DType::FP32, {NUM_VISITS, m, H});
-  b.hist_mlp = zeros(s, DType::FP32, {NUM_VISITS, m, H});
-  b.hist_k = zeros(s, DType::FP32, {NUM_VISITS, m, KV_DIM});
-  b.hist_v = zeros(s, DType::FP32, {NUM_VISITS, m, KV_DIM});
+  b.hist_attn = zeros(s, DType::FP32, {nv, m, H});
+  b.hist_mlp = zeros(s, DType::FP32, {nv, m, H});
+  b.hist_k = zeros(s, DType::FP32, {nv, m, KV_DIM});
+  b.hist_v = zeros(s, DType::FP32, {nv, m, KV_DIM});
   return b;
 }
 
 std::vector<const float*> Buffers::blocks(int l, int p) const {
   auto f = [](const Tensor& t) { return static_cast<const float*>(t.data); };
+  const int last = num_passes - 1;
   if (l < 1) return {};
   if (l < 7) return {f(B0)};
   if (l < 13) return {f(B0), f(B1)};
-  if (l < 19) return {f(B0), f(B1), f(B2[l < LOOP_END ? p : 2])};
-  return {f(B0), f(B1), f(B2[2]), f(E[2])};
+  if (l < 19) return {f(B0), f(B1), f(B2[l < LOOP_END ? p : last])};
+  return {f(B0), f(B1), f(B2[last]), f(E[last])};
 }
 
 }  // namespace ingine::model

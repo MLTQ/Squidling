@@ -43,8 +43,9 @@ Weights load_weights(const std::filesystem::path& model_dir, bool dense_fp8, cud
 Layer load_layer(const std::filesystem::path& model_dir, int l, bool dense_fp8, cudaStream_t stream,
                  std::vector<DeviceBuffer>& storage);
 Ablation load_ablation(const std::filesystem::path& path);  // empty path: Ablation.none()
-State make_state(int max_ctx, bool kv_fp8, bool kv_tq4 = false, bool kv_loopdelta = false, bool kv_sidecar = false);
-Buffers make_buffers(int m);
+State make_state(int max_ctx, bool kv_fp8, bool kv_tq4 = false, bool kv_loopdelta = false, bool kv_sidecar = false,
+                 int loop_passes = PASSES);
+Buffers make_buffers(int m, int loop_passes = PASSES);
 
 // model.State.reset: ring_pos = -1, conv states = 0, length = 0 (caches keep their contents).
 void reset_state(State& state, cudaStream_t stream);
@@ -111,6 +112,10 @@ class Runtime {
   const Ablation& ablation() const { return ablation_; }
   State& state() { return state_; }
   const State& state() const { return state_; }
+  int loop_passes() const { return state_.plan.num_passes; }
+  int max_loop_passes() const { return max_loop_passes_; }
+  // Dynamically switches mid-stack loop passes (<= max_loop_passes_) and re-captures decode CUDA graphs (<0.4s).
+  void set_loop_passes(int passes);
 
   // Call widths available: {1}, or {1, 2, 4, 8} with options.spec.
   bool has_width(int m) const;
@@ -187,6 +192,7 @@ class Runtime {
   StatePtrs state_ptrs() const;
 
   RuntimeOptions options_;
+  int max_loop_passes_ = PASSES;
   cudaStream_t stream_ = nullptr;
   Weights weights_;
   Ablation ablation_;

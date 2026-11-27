@@ -91,6 +91,41 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID ./native/build/apps/serve/ingine-serve \
   --prefill-chunk 1024 --draft-ctx 8192 --spec --max-ctx 524288
 ```
 
+### 7. Hybrid Recursive Self-Improvement (RSI), Dynamic `--loop-passes 3|4|5` & Native CUDA `FP-Solve`
+Implemented in [fp_solve.h](native/src/model/fp_solve.h), [fp_solve.cu](native/src/model/fp_solve.cu), [tools/es/overnight_rsi.py](tools/es/overnight_rsi.py), [tools/es/verifiers/hard_suite.py](tools/es/verifiers/hard_suite.py), and [tools/es/verifiers/prose_rlvr.py](tools/es/verifiers/prose_rlvr.py):
+- **Dynamic Runtime Loop Depth (`--loop-passes 3|4|5`):** Generalizes Squidling's mid-stack recurrent loop (`L6..17`) in `ingine-serve`, `ingine-bench`, and `squidling-es` (with live `<0.4s` pass-count switching and automatic LoopDelta-TQ 2-bit delta compression on Pass 3 & 4 — only `+120 MB` VRAM for 4-pass!).
+- **Native CUDA Null-Space Cholesky Editing (`fp_solve.cu`, `<285 MB` peak scratch, ZERO backprop):**
+  - `fp_solve_loop`: Closed-form fixed-point stabilization solving $(G_{\text{edit}} + \lambda G_{\text{keep}} + \alpha I)\,\Delta W^T = B$ via `cuBLAS` + `cuSOLVER` (`cusolverDnSpotrf`/`Spotrs`) across 168 loop matrices so 4-pass looping works out-of-the-box without repetition collapse.
+  - `fp_distill_context`: Teleports a `SKILL.md` manual out of system-prompt context directly into layer weights orthogonally to multi-domain code/math/prose null-space anchors, paired with full-completion-anchored surgical sparse readout (`15` Python-safe CLI tokens, `anc_kl = 0.00093`).
+  - `fp_distill_pass4_to_3`: Analytically distills verified 4-pass breakthroughs back into faster 3-pass weights on `L6..18`, followed by joint 4-pillar Nullspace-KL **EGGROLL ES**.
+- **Measured Overnight 4-Pillar Blind Held-Out Results (1× RTX 4090, ZERO backprop, strict anti-forgetting gate):**
+
+| Blind Held-Out Pillar | Base Inkling-2-Mini | Hybrid RSI Overlay (`--es-weights`) | Delta |
+|---|---:|---:|---:|
+| **Composite (4-Pillar, 3p + 4p)** | `0.4855` | **`0.7460`** | **`+0.2605`** |
+| **Hard AIME/Olympiad Math (3-pass)** | `16/24 (66.7%)` | **`21/24 (87.5%)`** | **`+20.8 pp`** |
+| **Hard AIME/Olympiad Math (4-pass)** | `0/24 (0.0%, 38% rep)` | **`8/24 (33.3%, 0% rep)`** *(12/24 in FP-Solve)* | **`+33.3 pp`** |
+| **Hard Python & 3D Lenia/NCA Code (3-pass)** | `7/8 (87.5%)` | **`7/8 (87.5%)`** | **0 forgetting** |
+| **Hard Python & 3D Lenia/NCA Code (4-pass)** | `0/8 (0.0%)` | **`6/8 (75.0%)`** | **`+75.0 pp`** |
+| **Crisp Zero-Slop Prose (3-pass)** | `0.930 (slop=1, cv=0.50)` | **`0.936 (slop=0, cv=0.53)`** | **`slop → 0`** |
+| **Zero-Prompt `vz` CLI Mastery (3-pass)** | `0.286 (pos=0.000, neg=1.000)` | **`0.712 (pos=0.597, neg=1.000)`** | **`+0.426` (`100%` neg)** |
+| **Base-Model Anchor KL / `ingine-validate`** | `0.0000` | **`KL = 0.0586`** (`abl_kv16_chat` `30/32 = 93.8%` top-1, prefill KL `3.49e-9`) | guarded |
+| **`ingine-bench --spec` Decode Speed** | `196 tok/s` (3p) | **`196.3 tok/s` chat / `268.8 tok/s` code (3p)** • **`159.1 / 182.9 tok/s` (4p, `17.29 GB`)** | **0% overhead** |
+
+```bash
+# Run the full 4-pillar Hybrid RSI campaign on a single RTX 4090
+python3 tools/es/overnight_rsi.py --out-dir es_runs/overnight_rsi_v2 \
+  --eval-math-n 24 --train-math-n 48 --rsi-gens 5 --es-gens-per-rsi 3 --es-pairs 6 --max-kl 0.13
+
+# Serve the evolved overlay in 3-pass (196-269 tok/s) or 4-pass (159-183 tok/s, --loop-passes 4)
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 ./native/build/apps/serve/ingine-serve \
+  --model-dir models/Inkling-2-Mini \
+  --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \
+  --es-weights es_runs/overnight_rsi_v2/squidling_overnight_best.safetensors \
+  --loop-passes 3 --engine --dense-fp8 --kv-loopdelta --embed-cpu --experts-fp4 4 \
+  --prefill-chunk 1024 --draft-ctx 8192 --spec --max-ctx 131072
+```
+
 #### Measured Multi-GPU Benchmarks (RTX 4090 + RTX 2070 SUPER, LoopDelta-TQ, 16-Token Tiled + `m16n8k8` Tensor Cores)
 
 - **Needle-in-a-Haystack (70,642 tokens, passphrase buried at 35% depth, full Slim+Fast stack):**

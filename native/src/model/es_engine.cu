@@ -231,6 +231,31 @@ __global__ void accum_eggroll_kernel(float* __restrict__ master, const float* __
   }
 }
 
+__global__ void slice_norm_sq_kernel(const float* __restrict__ w, const float* __restrict__ dw, std::size_t n,
+                                     float* __restrict__ out_w_sq, float* __restrict__ out_dw_sq) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  float ws = 0.f, ds = 0.f;
+  if (i < n) {
+    const float a = w[i], b = dw[i];
+    ws = a * a;
+    ds = b * b;
+  }
+  for (int o = 16; o > 0; o >>= 1) {
+    ws += __shfl_xor_sync(0xffffffffu, ws, o);
+    ds += __shfl_xor_sync(0xffffffffu, ds, o);
+  }
+  if ((threadIdx.x & 31) == 0) {
+    if (ws != 0.f) atomicAdd(out_w_sq, ws);
+    if (ds != 0.f) atomicAdd(out_dw_sq, ds);
+  }
+}
+
+__global__ void add_scaled_slice_kernel(float* __restrict__ w, const float* __restrict__ dw, float scale,
+                                        std::size_t n) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) w[i] += scale * dw[i];
+}
+
 // ---- Exact per-row NLL and KL kernels (1 block of 256 threads per row) ----
 
 __global__ void row_nll_kernel(const float* __restrict__ logits, const std::int32_t* __restrict__ targets, int V,
@@ -575,6 +600,39 @@ void EsEngine::load_safetensors(const std::filesystem::path& path, cudaStream_t 
     set_sparse_unembed_rows(rids, rows, stream);
   }
   CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+double EsEngine::apply_delta_slice(const std::string& name, int row_off, int rows, int cols, const float* dW_dev,
+                                   float max_rel, cudaStream_t stream) {
+  Entry* target = nullptr;
+  for (Entry& e : entries_) {
+    if (e.name == name) {
+      target = &e;
+      break;
+    }
+  }
+  if (!target) return 0.0;
+  if (target->cols != cols || row_off < 0 || row_off + rows > target->rows) {
+    throw std::invalid_argument("apply_delta_slice: shape mismatch for " + name);
+  }
+  const std::size_t n = std::size_t(rows) * cols;
+  float* w_ptr = static_cast<float*>(target->master_f32.p) + std::size_t(row_off) * cols;
+  DeviceBuffer norms(2 * sizeof(float));
+  CUDA_CHECK(cudaMemsetAsync(norms.p, 0, 2 * sizeof(float), stream));
+  float* d_norms = static_cast<float*>(norms.p);
+  slice_norm_sq_kernel<<<grid_of(n), 256, 0, stream>>>(w_ptr, dW_dev, n, d_norms, d_norms + 1);
+  float h_norms[2] = {0.f, 0.f};
+  CUDA_CHECK(cudaMemcpyAsync(h_norms, d_norms, 2 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const double w_norm = std::sqrt(double(h_norms[0])) + 1e-12;
+  const double dw_norm = std::sqrt(double(h_norms[1]));
+  if (!std::isfinite(dw_norm) || dw_norm == 0.0) return 0.0;
+  const double rel = dw_norm / w_norm;
+  const float scale = (max_rel > 0.f && rel > double(max_rel)) ? float(double(max_rel) / rel) : 1.0f;
+  add_scaled_slice_kernel<<<grid_of(n), 256, 0, stream>>>(w_ptr, dW_dev, scale, n);
+  sync_entry(*target, 0, 0.f, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  return std::min(rel, max_rel > 0.f ? double(max_rel) : rel);
 }
 
 void EsEngine::set_sparse_unembed_rows(const std::vector<std::int32_t>& row_ids, const std::vector<float>& rows_f32,

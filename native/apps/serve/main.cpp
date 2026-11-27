@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
   std::string model_dir, host = "127.0.0.1", ablation, es_weights, backend = "fast", model_id, log_level = "INFO",
               tap_socket;
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1, prefill_chunk = 3072,
-      draft_ctx = 65536, experts_fp4 = 0;
+      draft_ctx = 65536, experts_fp4 = 0, loop_passes = 3;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false,
        kv_sidecar = false, embed_cpu = false, spec = false, no_vision = false;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
@@ -86,6 +86,8 @@ int main(int argc, char** argv) {
   ap.exclusive({"--engine", "--fake"}, true);
   ap.option("--ablation", "", "ablation file (safetensors) applied at every visit", &ablation);
   ap.option("--es-weights", "", "evolved ES weights overlay (.safetensors created by squidling-es)", &es_weights);
+  ap.option("--loop-passes", "", "mid-stack loop passes for L6..17 (3 default, 4 or 5 with FP-Solve/RSI)",
+            &loop_passes);
   ap.option("--tap-socket", "", "AF_UNIX SOCK_DGRAM path to stream live 4-depth residual taps (off when empty)",
             &tap_socket);
   ap.option("--max-ctx", "", "positions held by the full-attention caches", &max_ctx);
@@ -163,6 +165,7 @@ int main(int argc, char** argv) {
       options.model_dir = model_dir;
       options.ablation = ablation;
       options.es_weights = es_weights;
+      options.loop_passes = loop_passes;
       options.max_ctx = max_ctx;
       options.prefill_chunk = prefill_chunk;
       options.draft_ctx = draft_ctx;

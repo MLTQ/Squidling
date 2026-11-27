@@ -86,6 +86,7 @@ struct GenerateStats {
 struct RuntimeOptions {
   std::filesystem::path model_dir, ablation;  // empty ablation: original model
   std::filesystem::path es_weights;           // optional ES evolved weights overlay (.safetensors)
+  int loop_passes = 3;                        // mid-stack loop passes for L6..17 (3 default, 4 or 5 for deeper thinking)
   int max_ctx = 65536;
   // Tokens per prefill chunk. 3072 (the largest the sliding attention takes) reads a long prompt 6-10% faster
   // than 2048 for 0.38 GB more scratch; 1024 saves ~0.75 GB of primary GPU scratch.

@@ -69,6 +69,12 @@ class EsEngine {
   // Loads a Safetensors overlay into both FP32 master weights and live GPU Weights.
   void load_safetensors(const std::filesystem::path& path, cudaStream_t stream);
 
+  // Adds a closed-form delta `dW_dev` (device FP32 [rows, cols]) to row slice [row_off .. row_off+rows)
+  // of master entry `name` (clamped to ||dW||_F <= max_rel * ||W_orig||_F) and syncs live GPU Weights.
+  // Returns the applied relative Frobenius norm ||dW||_F / ||W_orig||_F.
+  double apply_delta_slice(const std::string& name, int row_off, int rows, int cols, const float* dW_dev,
+                           float max_rel, cudaStream_t stream);
+
   // Instant host-RAM snapshot / restore of FP32 master weights (zero disk I/O for KL-guard rollback!).
   void snapshot_ram(cudaStream_t stream);
   void restore_ram(cudaStream_t stream);
@@ -144,6 +150,8 @@ class EsSession {
   virtual void load_safetensors(const std::filesystem::path& path) = 0;
   virtual void snapshot_ram() = 0;
   virtual void restore_ram() = 0;
+  virtual void set_loop_passes(int passes) = 0;
+  virtual int loop_passes() const = 0;
   // Exact zero-backprop sparse readout alignment on the unique target token rows of `weights.unembed`,
   // regularized by exact full-200K-vocab KL on anchor prompts + L2 tether to base weights.
   struct ReadoutItem {
@@ -164,6 +172,31 @@ class EsSession {
                                           const std::vector<std::vector<std::int32_t>>& anchor_prompts,
                                           const std::vector<std::int32_t>& allowed_token_ids, int steps, float lr,
                                           float kl_beta, float l2_reg) = 0;
+
+  // Closed-form null-space Cholesky editing (FP-Solve & Null-Space Context Distillation, zero backprop!).
+  struct FpSolveStats {
+    int n_matrices = 0;
+    double mean_rel = 0.0;
+    double max_rel = 0.0;
+    double sec = 0.0;
+  };
+  struct ContextDistillPair {
+    std::vector<std::int32_t> teacher_ids;  // [system + SKILL.md + user + assistant]
+    std::vector<std::int32_t> student_ids;  // [system (NO manual) + user + assistant]
+    int tail_tokens = 0;                    // aligned trailing token count (user + assistant)
+  };
+  // Mode 1: Label-free 4-pass Banach fixed-point stabilization (contracts Pass 4 -> Pass 3, protects Passes 1..3).
+  virtual FpSolveStats fp_solve_loop(const std::vector<std::vector<std::int32_t>>& cal_prompts, float lam_keep,
+                                     float ridge_frac, float max_rel, int layer_lo, int layer_hi) = 0;
+  // Mode 2: Closed-form null-space SKILL.md context distillation (teacher_ids -> student_ids, protects keep_prompts).
+  virtual FpSolveStats fp_distill_context(const std::vector<ContextDistillPair>& pairs,
+                                          const std::vector<std::vector<std::int32_t>>& keep_prompts, float lam_keep,
+                                          float ridge_frac, float max_rel, int layer_lo, int layer_hi) = 0;
+  // Mode 3: Analytic self-distillation of verified 4-pass activations back into native 3-pass weights.
+  virtual FpSolveStats fp_distill_pass4_to_3(const std::vector<std::vector<std::int32_t>>& verified_seqs,
+                                             const std::vector<std::vector<std::int32_t>>& keep_prompts,
+                                             float lam_keep, float ridge_frac, float max_rel, int layer_lo,
+                                             int layer_hi) = 0;
   // Exact forward-pass mean NLL of target_ids given prompt_ids (no decode steps needed).
   virtual double score_nll(std::span<const std::int32_t> prompt_ids, std::span<const std::int32_t> target_ids) = 0;
   // Captures base-model logits on trailing positions of each prompt (stored in host RAM, 0 permanent VRAM).

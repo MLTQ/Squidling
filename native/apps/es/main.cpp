@@ -69,7 +69,7 @@ void write_json_line(const nlohmann::json& j) {
 int main(int argc, char** argv) {
   std::string model_dir = default_model_dir(), ablation, es_weights, es_targets = "routers,gates",
               es_mode_str = "eggroll";
-  int max_ctx = 8192, prefill_chunk = 1024, draft_ctx = 4096, experts_fp4 = 0, es_rank = 8;
+  int max_ctx = 8192, prefill_chunk = 1024, draft_ctx = 4096, experts_fp4 = 0, es_rank = 8, loop_passes = 3;
   bool dense_fp8 = true, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, embed_cpu = false,
        spec = false, no_dense_fp8 = false;
   double spec_threshold = 0.8;
@@ -85,6 +85,7 @@ int main(int argc, char** argv) {
   ap.option("--es-mode", "{gaussian,eggroll}", "perturbation mode (default: eggroll)", &es_mode_str,
             {"gaussian", "eggroll"});
   ap.option("--es-rank", "", "EGGROLL low-rank factor rank r (default: 8)", &es_rank);
+  ap.option("--loop-passes", "", "mid-stack loop passes for L6..17 (3 default, 4 or 5)", &loop_passes);
   ap.option("--max-ctx", "", "max context positions (default: 8192)", &max_ctx);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk (default: 1024)", &prefill_chunk);
   ap.option("--draft-ctx", "", "drafter ring slots (default: 4096)", &draft_ctx);
@@ -114,6 +115,7 @@ int main(int argc, char** argv) {
     opt.model_dir = model_dir;
     opt.ablation = ablation;
     opt.es_weights = es_weights;
+    opt.loop_passes = loop_passes;
     opt.max_ctx = max_ctx;
     opt.prefill_chunk = prefill_chunk;
     opt.draft_ctx = draft_ctx;
@@ -305,6 +307,10 @@ int main(int argc, char** argv) {
         } else if (cmd == "restore_ram") {
           session->restore_ram();
           write_json_line({{"ok", true}});
+        } else if (cmd == "set_loop_passes") {
+          const int passes = req.at("passes").get<int>();
+          session->set_loop_passes(passes);
+          write_json_line({{"ok", true}, {"loop_passes", session->loop_passes()}});
         } else if (cmd == "fit_unembed_skill") {
           const std::string default_sys = req.value("system", std::string());
           const std::string default_effort = req.value("effort", std::string("none"));
@@ -337,7 +343,19 @@ int main(int argc, char** argv) {
           std::vector<std::vector<std::int32_t>> anchors;
           if (req.contains("anchors")) {
             for (const auto& p : req.at("anchors")) {
-              anchors.push_back(render_chat(fmt, p.get<std::string>(), default_sys, default_effort, default_think).ids);
+              if (p.is_object()) {
+                const std::string pr = p.at("prompt").get<std::string>();
+                const std::string sy = p.value("system", default_sys);
+                const std::string ct = p.value("content", std::string());
+                auto ids = render_chat(fmt, pr, sy, default_effort, default_think).ids;
+                if (!ct.empty()) {
+                  const auto c_ids = tok.encode(ct + "<|end_message|><|content_model_end_sampling|>", /*special=*/true);
+                  ids.insert(ids.end(), c_ids.begin(), c_ids.end());
+                }
+                anchors.push_back(std::move(ids));
+              } else {
+                anchors.push_back(render_chat(fmt, p.get<std::string>(), default_sys, default_effort, default_think).ids);
+              }
             }
           }
           std::vector<std::int32_t> allowed_ids;
@@ -362,6 +380,109 @@ int main(int argc, char** argv) {
                            {"final_anchor_kl", r.final_anchor_kl},
                            {"delta_l2", r.delta_l2},
                            {"sec", sec}});
+        } else if (cmd == "fp_solve_loop") {
+          const std::string sys = req.value("system", std::string());
+          const std::string eff = req.value("effort", std::string("none"));
+          const bool think = req.value("enable_thinking", false);
+          const float lam_keep = req.value("lam_keep", 4.0f);
+          const float ridge_frac = req.value("ridge_frac", 0.06f);
+          const float max_rel = req.value("max_rel", 0.25f);
+          const int layer_lo = req.value("layer_lo", 6);
+          const int layer_hi = req.value("layer_hi", 18);
+          std::vector<std::vector<std::int32_t>> cal;
+          for (const auto& p : req.at("prompts")) {
+            cal.push_back(render_chat(fmt, p.get<std::string>(), sys, eff, think).ids);
+          }
+          const auto st_fp = session->fp_solve_loop(cal, lam_keep, ridge_frac, max_rel, layer_lo, layer_hi);
+          write_json_line({{"ok", true},
+                           {"n_matrices", st_fp.n_matrices},
+                           {"mean_rel", st_fp.mean_rel},
+                           {"max_rel", st_fp.max_rel},
+                           {"sec", st_fp.sec}});
+        } else if (cmd == "fp_distill_context") {
+          const std::string teacher_sys = req.at("teacher_system").get<std::string>();
+          const std::string student_sys = req.value("student_system", std::string());
+          const std::string eff = req.value("effort", std::string("none"));
+          const bool think = req.value("enable_thinking", false);
+          const float lam_keep = req.value("lam_keep", 6.0f);
+          const float ridge_frac = req.value("ridge_frac", 0.08f);
+          const float max_rel = req.value("max_rel", 0.18f);
+          const int layer_lo = req.value("layer_lo", 6);
+          const int layer_hi = req.value("layer_hi", 24);
+
+          std::vector<ingine::model::EsSession::ContextDistillPair> pairs;
+          for (const auto& it : req.at("items")) {
+            const std::string user_p = it.at("prompt").get<std::string>();
+            const std::string content = it.value("content", std::string());
+            const auto t_ren = render_chat(fmt, user_p, teacher_sys, eff, think);
+            const auto s_ren = render_chat(fmt, user_p, student_sys, eff, think);
+            std::vector<std::int32_t> tgt_ids;
+            if (!content.empty()) {
+              tgt_ids = tok.encode(content + "<|end_message|><|content_model_end_sampling|>", /*special=*/true);
+            }
+            // Compute exact aligned tail length: common suffix of (t_ren.ids, s_ren.ids) + tgt_ids!
+            int common_prompt_tail = 0;
+            while (common_prompt_tail < int(t_ren.ids.size()) && common_prompt_tail < int(s_ren.ids.size()) &&
+                   t_ren.ids[t_ren.ids.size() - 1 - common_prompt_tail] ==
+                       s_ren.ids[s_ren.ids.size() - 1 - common_prompt_tail]) {
+              ++common_prompt_tail;
+            }
+            ingine::model::EsSession::ContextDistillPair pair;
+            pair.teacher_ids = t_ren.ids;
+            pair.teacher_ids.insert(pair.teacher_ids.end(), tgt_ids.begin(), tgt_ids.end());
+            pair.student_ids = s_ren.ids;
+            pair.student_ids.insert(pair.student_ids.end(), tgt_ids.begin(), tgt_ids.end());
+            pair.tail_tokens = common_prompt_tail + int(tgt_ids.size());
+            pairs.push_back(std::move(pair));
+          }
+          std::vector<std::vector<std::int32_t>> keep;
+          for (const auto& kp : req.at("keep_prompts")) {
+            keep.push_back(render_chat(fmt, kp.get<std::string>(), student_sys, eff, think).ids);
+          }
+          const auto st_fp = session->fp_distill_context(pairs, keep, lam_keep, ridge_frac, max_rel, layer_lo, layer_hi);
+          write_json_line({{"ok", true},
+                           {"n_matrices", st_fp.n_matrices},
+                           {"mean_rel", st_fp.mean_rel},
+                           {"max_rel", st_fp.max_rel},
+                           {"sec", st_fp.sec}});
+        } else if (cmd == "fp_distill_pass4_to_3") {
+          const std::string sys = req.value("system", std::string());
+          const std::string eff = req.value("effort", std::string("none"));
+          const bool think = req.value("enable_thinking", false);
+          const float lam_keep = req.value("lam_keep", 6.0f);
+          const float ridge_frac = req.value("ridge_frac", 0.08f);
+          const float max_rel = req.value("max_rel", 0.15f);
+          const int layer_lo = req.value("layer_lo", 6);
+          const int layer_hi = req.value("layer_hi", 24);
+          std::vector<std::vector<std::int32_t>> seqs;
+          for (const auto& it : req.at("items")) {
+            auto ids = render_chat(fmt, it.at("prompt").get<std::string>(), sys, eff, think).ids;
+            const std::string r = it.value("reasoning", std::string());
+            const std::string c = it.value("content", std::string());
+            std::string tgt;
+            if (!r.empty()) {
+              tgt = r + "<|end_message|><|message_model|><|content_text|>" + c +
+                    "<|end_message|><|content_model_end_sampling|>";
+            } else if (!c.empty()) {
+              tgt = c + "<|end_message|><|content_model_end_sampling|>";
+            }
+            if (!tgt.empty()) {
+              const auto tids = tok.encode(tgt, /*special=*/true);
+              ids.insert(ids.end(), tids.begin(), tids.end());
+            }
+            seqs.push_back(std::move(ids));
+          }
+          std::vector<std::vector<std::int32_t>> keep;
+          for (const auto& kp : req.at("keep_prompts")) {
+            keep.push_back(render_chat(fmt, kp.get<std::string>(), sys, eff, think).ids);
+          }
+          const auto st_fp =
+              session->fp_distill_pass4_to_3(seqs, keep, lam_keep, ridge_frac, max_rel, layer_lo, layer_hi);
+          write_json_line({{"ok", true},
+                           {"n_matrices", st_fp.n_matrices},
+                           {"mean_rel", st_fp.mean_rel},
+                           {"max_rel", st_fp.max_rel},
+                           {"sec", st_fp.sec}});
         } else {
           write_json_line({{"ok", false}, {"error", "unknown cmd: " + cmd}});
         }

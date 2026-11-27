@@ -16,10 +16,9 @@
     "--interval"
   ],
   "skill_tokens": [
-    "vz", " wake", " snapshot", " watch", " --", " -t",
-    "verbose", "all", "connections", "no", "public", "ip",
-    "diff", "interval", "watch", "path", "exec", "remote", "mode",
-    " probe", " upload", " tail", "scale", " docker", " kube", "ctl", "adb", "//"
+    "vz", " wake", " snapshot", " watch", " --",
+    "verbose", "connections", "remote",
+    " probe", " upload", " tail", " docker", " kube", "ctl", "adb"
   ],
   "distill_traces": [
     {

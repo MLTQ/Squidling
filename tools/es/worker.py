@@ -22,6 +22,7 @@ class SquidlingEsWorker:
         es_targets: str = "routers,gates,wo",
         es_mode: str = "eggroll",
         es_rank: int = 8,
+        loop_passes: int = 3,
         max_ctx: int = 4096,
         prefill_chunk: int = 1024,
         draft_ctx: int = 4096,
@@ -39,6 +40,7 @@ class SquidlingEsWorker:
             "--es-targets", es_targets,
             "--es-mode", es_mode,
             "--es-rank", str(es_rank),
+            "--loop-passes", str(loop_passes),
             "--max-ctx", str(max_ctx),
             "--prefill-chunk", str(prefill_chunk),
             "--draft-ctx", str(draft_ctx),
@@ -217,6 +219,93 @@ class SquidlingEsWorker:
         if skill_tokens:
             payload["skill_tokens"] = skill_tokens
         return self._call(payload)
+
+    def set_loop_passes(self, passes: int) -> int:
+        return int(self._call({"cmd": "set_loop_passes", "passes": int(passes)})["loop_passes"])
+
+    def fp_solve_loop(
+        self,
+        prompts: list[str],
+        *,
+        system: str = "",
+        effort: str = "none",
+        enable_thinking: bool = False,
+        lam_keep: float = 4.0,
+        ridge_frac: float = 0.06,
+        max_rel: float = 0.25,
+        layer_lo: int = 6,
+        layer_hi: int = 18,
+    ) -> dict[str, Any]:
+        return self._call({
+            "cmd": "fp_solve_loop",
+            "prompts": prompts,
+            "system": system,
+            "effort": effort,
+            "enable_thinking": bool(enable_thinking),
+            "lam_keep": float(lam_keep),
+            "ridge_frac": float(ridge_frac),
+            "max_rel": float(max_rel),
+            "layer_lo": int(layer_lo),
+            "layer_hi": int(layer_hi),
+        })
+
+    def fp_distill_context(
+        self,
+        items: list[dict[str, Any]],
+        teacher_system: str,
+        student_system: str,
+        keep_prompts: list[str],
+        *,
+        effort: str = "none",
+        enable_thinking: bool = False,
+        lam_keep: float = 6.0,
+        ridge_frac: float = 0.08,
+        max_rel: float = 0.18,
+        layer_lo: int = 6,
+        layer_hi: int = 24,
+    ) -> dict[str, Any]:
+        return self._call({
+            "cmd": "fp_distill_context",
+            "items": items,
+            "teacher_system": teacher_system,
+            "student_system": student_system,
+            "keep_prompts": keep_prompts,
+            "effort": effort,
+            "enable_thinking": bool(enable_thinking),
+            "lam_keep": float(lam_keep),
+            "ridge_frac": float(ridge_frac),
+            "max_rel": float(max_rel),
+            "layer_lo": int(layer_lo),
+            "layer_hi": int(layer_hi),
+        })
+
+    def fp_distill_pass4_to_3(
+        self,
+        items: list[dict[str, Any]],
+        keep_prompts: list[str],
+        *,
+        system: str = "",
+        effort: str = "none",
+        enable_thinking: bool = False,
+        lam_keep: float = 6.0,
+        ridge_frac: float = 0.08,
+        max_rel: float = 0.15,
+        layer_lo: int = 6,
+        layer_hi: int = 24,
+    ) -> dict[str, Any]:
+        return self._call({
+            "cmd": "fp_distill_pass4_to_3",
+            "items": items,
+            "keep_prompts": keep_prompts,
+            "system": system,
+            "effort": effort,
+            "enable_thinking": bool(enable_thinking),
+            "lam_keep": float(lam_keep),
+            "ridge_frac": float(ridge_frac),
+            "max_rel": float(max_rel),
+            "layer_lo": int(layer_lo),
+            "layer_hi": int(layer_hi),
+        })
 
     def close(self) -> None:
         if self.proc.poll() is None:

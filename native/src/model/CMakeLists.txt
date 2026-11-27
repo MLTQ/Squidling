@@ -7,6 +7,7 @@ add_library(ingine_model STATIC
   tap_stream.cpp
   model_kernels.cu
   es_engine.cu
+  fp_solve.cu
 )
 # prefill (package Prefill) and the speculative loop (package Spec)
 foreach(src prefill.cpp drafter.cpp spec.cpp)
@@ -24,7 +25,9 @@ target_link_libraries(ingine_model PUBLIC
   ingine_kernels_attn
   ingine_kernels_head
   nlohmann_json::nlohmann_json
-  CUDA::cudart)
+  CUDA::cudart
+  CUDA::cublas
+  CUDA::cusolver)
 foreach(area prefill draft sidecar)
   if(TARGET ingine_kernels_${area})
     target_link_libraries(ingine_model PUBLIC ingine_kernels_${area})

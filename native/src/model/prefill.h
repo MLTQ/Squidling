@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -36,6 +37,32 @@ struct EmbedRows {
   const __nv_bfloat16* src = nullptr;
 };
 
+// Optional linear-layer activation hook for closed-form FP-Solve & Null-Space Context Distillation.
+enum class HookMatrix : int {
+  QkvGateDown0 = 0,
+  QkvGateDown1,
+  QkvGateDown2,
+  QkvGateForget0,
+  QkvGateForget1,
+  QkvGateForget2,
+  QkvGateGain0,
+  QkvGateGain1,
+  QkvGateGain2,
+  Wo,
+  MlpGateDown,
+  MlpGateForget,
+  MlpGateGain,
+  Router,
+  Count
+};
+
+struct PrefillHook {
+  // Called on `stream` immediately after computing Y = X @ W^T for `mat` at (layer `l`, pass `p`).
+  std::function<void(int l, int p, HookMatrix mat, const void* x, bool x_f32, const void* y, bool y_f32, int T,
+                     int d_in, int d_out, cudaStream_t s)>
+      on_linear;
+};
+
 class Prefiller {
  public:
   Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaStream_t stream);
@@ -45,7 +72,7 @@ class Prefiller {
 
   // Tokens with a negative id must be covered by `rows` (their embedding is the image placeholder's otherwise).
   void run(State& state, const std::int32_t* tokens, int T, int pos0, float* logits, Tensor* taps,
-           std::span<const EmbedRows> rows = {});
+           std::span<const EmbedRows> rows = {}, const PrefillHook* hook = nullptr);
 
   int max_chunk() const { return max_chunk_; }
   std::size_t device_bytes() const;  // scratch held by this object
@@ -62,7 +89,7 @@ class Prefiller {
   std::map<std::vector<const float*>, DeviceBuffer> tables_;
 
   // activations (rows = max_chunk), see prefill.cpp
-  float *B0_, *B1_, *B2_[PASSES], *E_[PASSES], *hid_, *part_, *y_, *y2_;
+  float *B0_, *B1_, *B2_[MAX_PASSES], *E_[MAX_PASSES], *hid_, *part_, *y_, *y2_;
   __nv_bfloat16 *xin_, *xm_, *xf_;
   float *mixf_, *msgs_, *mixm_;
   __nv_bfloat16 *proj_, *q_, *rel16_, *rel_, *krows_, *vrows_, *attn_out_, *wo_out_;

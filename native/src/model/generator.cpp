@@ -12,6 +12,7 @@
 #include "kernels/head/head.h"
 #include "model/drafter.h"
 #include "model/es_engine.h"
+#include "model/fp_solve.h"
 #include "model/prefill.h"
 #include "model/runtime.h"
 #include "model/spec.h"
@@ -69,6 +70,40 @@ class EngineGenerator final : public Generator {
     CUDA_CHECK(cudaSetDevice(device_));
     forget_state();
     parked_.clear();
+  }
+
+  void set_loop_passes(int passes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CUDA_CHECK(cudaSetDevice(device_));
+    forget_state();
+    parked_.clear();
+    if (passes == rt_.loop_passes()) return;
+    rt_.set_loop_passes(passes);
+    if (spec_) spec_ = std::make_unique<SpecLoop>(rt_, *drafter_);
+  }
+
+  int loop_passes() const { return rt_.loop_passes(); }
+
+  void prefill_with_hook(std::span<const std::int32_t> ids, const PrefillHook* hook, int* out_chunk_pos = nullptr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CUDA_CHECK(cudaSetDevice(device_));
+    forget_state();
+    parked_.clear();
+    State& st = rt_.state();
+    const cudaStream_t s = rt_.stream();
+    reset_state(st, s);
+    st.length = 0;
+    const std::size_t chunk = std::size_t(options_.prefill_chunk);
+    for (std::size_t pos = 0; pos < ids.size(); pos += chunk) {
+      const int T = int(std::min(chunk, ids.size() - pos));
+      if (out_chunk_pos) *out_chunk_pos = int(pos);
+      CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, ids.data() + pos, std::size_t(T) * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, s));
+      prefiller_.run(st, static_cast<const std::int32_t*>(chunk_tokens_.p), T, int(pos),
+                     static_cast<float*>(logits_.p), nullptr, {}, hook);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    forget_state();
   }
 
   // Runs Prefiller over `ids` (resetting state first) and invokes `on_chunk_taps(chunk_start, T, taps_ptr)`
@@ -646,6 +681,9 @@ class EsSessionImpl final : public EsSession {
     es_->restore_ram(gen_->runtime().stream());
   }
 
+  void set_loop_passes(int passes) override { gen_->set_loop_passes(passes); }
+  int loop_passes() const override { return gen_->loop_passes(); }
+
   ReadoutResult fit_unembed_skill(const std::vector<ReadoutItem>& items,
                                   const std::vector<std::vector<std::int32_t>>& anchor_prompts,
                                   const std::vector<std::int32_t>& allowed_token_ids, int steps, float lr,
@@ -774,25 +812,45 @@ class EsSessionImpl final : public EsSession {
       });
     }
 
-    // 3b. Extract anchor hidden states & exact base probabilities on general prompts
+    // 3b. Extract anchor hidden states & exact base probabilities across the FULL anchor sequence
+    // (including assistant completions such as Python code & standard bash commands so sparse readout
+    // rows like `vz` are strictly KL-clamped inside code blocks as well as user prompts).
     for (const auto& ids : anchor_prompts) {
       if (ids.empty()) continue;
       const int n = int(ids.size());
-      const int k_rows = std::min(kBatch, std::min(8, n));
-      const int start_pos = n - k_rows;
+      const int max_keep = 64;
+      const int stride = std::max(1, (n + max_keep - 1) / max_keep);
       gen_->prefill_with_taps(ids, [&](int chunk_start, int T, const __nv_bfloat16* taps) {
-        const int g_lo = std::max(chunk_start, start_pos);
-        const int g_hi = chunk_start + T;
-        for (int g = g_lo; g < g_hi; g += kBatch) {
-          const int M = std::min(kBatch, g_hi - g);
-          const int local_start = g - chunk_start;
-          const __nv_bfloat16* src = taps + (std::size_t(local_start) * NUM_TAPS + (NUM_TAPS - 1)) * HIDDEN;
-          extract_batch(src, M, [&](int, const float* hf, const float* logits) {
+        std::vector<int> local_sel;
+        local_sel.reserve(64);
+        for (int local = 0; local < T; ++local) {
+          const int g = chunk_start + local;
+          if ((g % stride == 0) || (g >= n - 12)) local_sel.push_back(local);
+        }
+        for (std::size_t off = 0; off < local_sel.size(); off += std::size_t(kBatch)) {
+          const int M = int(std::min(std::size_t(kBatch), local_sel.size() - off));
+          for (int m = 0; m < M; ++m) {
+            const __nv_bfloat16* src =
+                taps + (std::size_t(local_sel[off + std::size_t(m)]) * NUM_TAPS + (NUM_TAPS - 1)) * HIDDEN;
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<__nv_bfloat16*>(xf_batch_.p) + std::size_t(m) * HIDDEN, src,
+                                       std::size_t(HIDDEN) * 2, cudaMemcpyDeviceToDevice, s));
+          }
+          kernels::dense::head(static_cast<const __nv_bfloat16*>(xf_batch_.p), M, head_mat,
+                               static_cast<float*>(logits_batch_.p), false, s);
+          CUDA_CHECK(
+              cudaMemcpyAsync(h_xf_bf16.data(), xf_batch_.p, std::size_t(M) * HIDDEN * 2, cudaMemcpyDeviceToHost, s));
+          CUDA_CHECK(cudaMemcpyAsync(h_logits.data(), logits_batch_.p, std::size_t(M) * UNPADDED_VOCAB * 4,
+                                     cudaMemcpyDeviceToHost, s));
+          CUDA_CHECK(cudaStreamSynchronize(s));
+          std::vector<float> hf(HIDDEN);
+          for (int m = 0; m < M; ++m) {
+            for (int j = 0; j < HIDDEN; ++j) hf[j] = __bfloat162float(h_xf_bf16[std::size_t(m) * HIDDEN + j]);
             AnchorRow ar;
-            ar.h.assign(hf, hf + HIDDEN);
-            compute_stats(logits, ar.log_z_rest, ar.lse_base, &ar.p_base, &ar.z_base);
+            ar.h.assign(hf.begin(), hf.end());
+            compute_stats(h_logits.data() + std::size_t(m) * UNPADDED_VOCAB, ar.log_z_rest, ar.lse_base, &ar.p_base,
+                          &ar.z_base);
             anchor_rows.push_back(std::move(ar));
-          });
+          }
         }
       });
     }
@@ -916,6 +974,340 @@ class EsSessionImpl final : public EsSession {
     gen_->invalidate_state();
     es_->set_sparse_unembed_rows(skill_ids, W, s);
     return res;
+  }
+
+  // ---- Closed-Form Null-Space Cholesky Editing (FP-Solve, SKILL.md Teleportation & Pass4->3 RSI) ----
+
+  struct MatSpec {
+    HookMatrix hm;
+    std::string es_name;
+    int row_off = 0, rows = 0, cols = 0;
+    bool is_gate = false;
+  };
+
+  static std::vector<std::vector<MatSpec>> layer_stages(int l) {
+    const std::string p = "es.layer." + std::to_string(l) + ".";
+    const bool loop = is_loop_layer(l);
+    std::vector<std::vector<MatSpec>> stages;
+    if (loop) {
+      // Solve each 4608x4608 gate_down individually so peak Cholesky VRAM stays <300 MB.
+      stages.push_back({{HookMatrix::QkvGateDown0, p + "qkv_gate_down", 0 * GATE_RANK, GATE_RANK, 2 * HIDDEN, true}});
+      stages.push_back({{HookMatrix::QkvGateDown1, p + "qkv_gate_down", 1 * GATE_RANK, GATE_RANK, 2 * HIDDEN, true}});
+      stages.push_back({{HookMatrix::QkvGateDown2, p + "qkv_gate_down", 2 * GATE_RANK, GATE_RANK, 2 * HIDDEN, true}});
+      stages.push_back({
+          {HookMatrix::QkvGateForget0, p + "qkv_gate_forget", 0 * HIDDEN, HIDDEN, GATE_RANK, true},
+          {HookMatrix::QkvGateForget1, p + "qkv_gate_forget", 1 * HIDDEN, HIDDEN, GATE_RANK, true},
+          {HookMatrix::QkvGateForget2, p + "qkv_gate_forget", 2 * HIDDEN, HIDDEN, GATE_RANK, true},
+          {HookMatrix::QkvGateGain0, p + "qkv_gate_gain", 0 * HIDDEN, HIDDEN, GATE_RANK, true},
+          {HookMatrix::QkvGateGain1, p + "qkv_gate_gain", 1 * HIDDEN, HIDDEN, GATE_RANK, true},
+          {HookMatrix::QkvGateGain2, p + "qkv_gate_gain", 2 * HIDDEN, HIDDEN, GATE_RANK, true},
+      });
+    }
+    stages.push_back({{HookMatrix::Wo, p + "wo", 0, HIDDEN, HEADS * HEAD_DIM, false}});
+    if (loop) {
+      stages.push_back({{HookMatrix::MlpGateDown, p + "mlp1_gate_down", 0, GATE_RANK, 2 * HIDDEN, true}});
+      stages.push_back({
+          {HookMatrix::MlpGateForget, p + "mlp1_gate_forget", 0, HIDDEN, GATE_RANK, true},
+          {HookMatrix::MlpGateGain, p + "mlp1_gate_gain", 0, HIDDEN, GATE_RANK, true},
+      });
+    }
+    stages.push_back({{HookMatrix::Router, p + "router", 0, EXPERTS, HIDDEN, false}});
+    return stages;
+  }
+
+  FpSolveStats fp_solve_loop(const std::vector<std::vector<std::int32_t>>& cal_prompts, float lam_keep,
+                             float ridge_frac, float max_rel, int layer_lo, int layer_hi) override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    const auto t0 = std::chrono::steady_clock::now();
+    const int saved_passes = gen_->loop_passes();
+    gen_->set_loop_passes(4);
+    const cudaStream_t s = gen_->runtime().stream();
+    layer_lo = std::max(LOOP_START, layer_lo);
+    layer_hi = std::min(LOOP_END, layer_hi);
+
+    // 1. Capture Pass-3 (p == 2) healthy targets Y3 across all calibration prompts in one sweep
+    // Key: (l, int(hm), prompt_idx) -> vector<float> [n_sel * d_out]
+    const int stride = 2;
+    std::map<std::tuple<int, int, int>, std::vector<float>> clean_y3;
+    int cur_prompt = 0;
+    PrefillHook cap_hook;
+    cap_hook.on_linear = [&](int l, int p, HookMatrix hm, const void*, bool, const void* y, bool y_f32, int T, int,
+                             int d_out, cudaStream_t st) {
+      if (l < layer_lo || l >= layer_hi || p != 2) return;
+      const int n_sel = (T > 0) ? ((T - 1) / stride + 1) : 0;
+      if (n_sel <= 0) return;
+      auto& vec = clean_y3[{l, int(hm), cur_prompt}];
+      const std::size_t prev = vec.size();
+      vec.resize(prev + std::size_t(n_sel) * d_out);
+      capture_rows_to_host(y, y_f32, T, d_out, 0, stride, vec.data() + prev, st);
+    };
+    for (int i = 0; i < int(cal_prompts.size()); ++i) {
+      cur_prompt = i;
+      gen_->prefill_with_hook(cal_prompts[i], &cap_hook);
+    }
+
+    // 2. Layer-by-layer stage cascade (L6 -> L17): align Pass 4 (p==3) -> Pass 3 while keeping Passes 0..2 fixed
+    FpSolveStats stats;
+    double sum_rel = 0.0;
+    for (int l = layer_lo; l < layer_hi; ++l) {
+      for (const auto& stage : layer_stages(l)) {
+        std::vector<std::unique_ptr<NullspaceRidgeSolver>> solvers;
+        solvers.reserve(stage.size());
+        for (const auto& ms : stage) {
+          auto sv = std::make_unique<NullspaceRidgeSolver>();
+          sv->reset(ms.cols, ms.rows, s);
+          solvers.push_back(std::move(sv));
+        }
+        std::vector<std::size_t> y_offsets(stage.size(), 0);
+        PrefillHook solve_hook;
+        solve_hook.on_linear = [&](int hl, int hp, HookMatrix hm, const void* x, bool x_f32, const void* y, bool y_f32,
+                                   int T, int, int d_out, cudaStream_t st) {
+          if (hl != l) return;
+          for (std::size_t si = 0; si < stage.size(); ++si) {
+            if (stage[si].hm != hm) continue;
+            if (hp < 3) {
+              solvers[si]->add_keep(x, x_f32, T, 0, stride, st);
+            } else if (hp == 3) {
+              const auto it = clean_y3.find({l, int(hm), cur_prompt});
+              if (it == clean_y3.end()) continue;
+              const int n_sel = (T > 0) ? ((T - 1) / stride + 1) : 0;
+              if (y_offsets[si] + std::size_t(n_sel) * d_out <= it->second.size()) {
+                solvers[si]->add_edit(x, x_f32, y, y_f32, it->second.data() + y_offsets[si], T, 0, stride, st);
+                y_offsets[si] += std::size_t(n_sel) * d_out;
+              }
+            }
+          }
+        };
+        for (int i = 0; i < int(cal_prompts.size()); ++i) {
+          cur_prompt = i;
+          std::fill(y_offsets.begin(), y_offsets.end(), 0);
+          gen_->prefill_with_hook(cal_prompts[i], &solve_hook);
+        }
+        for (std::size_t si = 0; si < stage.size(); ++si) {
+          const auto& ms = stage[si];
+          const float lk = ms.is_gate ? lam_keep * 0.7f : lam_keep;
+          const float* dW = solvers[si]->solve(lk, ridge_frac, s);
+          if (dW) {
+            const double rel = es_->apply_delta_slice(ms.es_name, ms.row_off, ms.rows, ms.cols, dW, max_rel, s);
+            ++stats.n_matrices;
+            sum_rel += rel;
+            stats.max_rel = std::max(stats.max_rel, rel);
+          }
+        }
+      }
+    }
+
+    gen_->set_loop_passes(saved_passes);
+    stats.mean_rel = stats.n_matrices > 0 ? sum_rel / double(stats.n_matrices) : 0.0;
+    stats.sec = seconds_since(t0);
+    return stats;
+  }
+
+  FpSolveStats fp_distill_context(const std::vector<ContextDistillPair>& pairs,
+                                  const std::vector<std::vector<std::int32_t>>& keep_prompts, float lam_keep,
+                                  float ridge_frac, float max_rel, int layer_lo, int layer_hi) override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    const auto t0 = std::chrono::steady_clock::now();
+    const int saved_passes = gen_->loop_passes();
+    gen_->set_loop_passes(3);
+    const cudaStream_t s = gen_->runtime().stream();
+    layer_lo = std::max(LOOP_START, layer_lo);
+    layer_hi = std::min(LAYERS, layer_hi);
+
+    // 1. Capture teacher activations on the aligned trailing `tail_tokens` across all layers & passes
+    // Key: (l, p, int(hm), pair_idx) -> vector<float> [tail_tokens * d_out]
+    std::map<std::tuple<int, int, int, int>, std::vector<float>> teacher_y;
+    int cur_pair = 0, chunk_pos = 0, cur_tail_start = 0;
+    PrefillHook cap_hook;
+    cap_hook.on_linear = [&](int l, int p, HookMatrix hm, const void*, bool, const void* y, bool y_f32, int T, int,
+                             int d_out, cudaStream_t st) {
+      if (l < layer_lo || l >= layer_hi) return;
+      const int g_lo = std::max(chunk_pos, cur_tail_start);
+      const int g_hi = chunk_pos + T;
+      if (g_lo >= g_hi) return;
+      const int local_start = g_lo - chunk_pos;
+      const int cnt = g_hi - g_lo;
+      auto& vec = teacher_y[{l, p, int(hm), cur_pair}];
+      const std::size_t prev = vec.size();
+      vec.resize(prev + std::size_t(cnt) * d_out);
+      capture_rows_to_host(y, y_f32, T, d_out, local_start, 1, vec.data() + prev, st);
+    };
+    for (int i = 0; i < int(pairs.size()); ++i) {
+      cur_pair = i;
+      cur_tail_start = std::max(0, int(pairs[i].teacher_ids.size()) - pairs[i].tail_tokens);
+      gen_->prefill_with_hook(pairs[i].teacher_ids, &cap_hook, &chunk_pos);
+    }
+
+    // 2. Layer-by-layer null-space Cholesky cascade: match student (NO SKILL.md) -> teacher (WITH SKILL.md)
+    //    while keeping general `keep_prompts` activations orthogonal to every weight update!
+    FpSolveStats stats;
+    double sum_rel = 0.0;
+    for (int l = layer_lo; l < layer_hi; ++l) {
+      for (const auto& stage : layer_stages(l)) {
+        std::vector<std::unique_ptr<NullspaceRidgeSolver>> solvers;
+        solvers.reserve(stage.size());
+        for (const auto& ms : stage) {
+          auto sv = std::make_unique<NullspaceRidgeSolver>();
+          sv->reset(ms.cols, ms.rows, s);
+          solvers.push_back(std::move(sv));
+        }
+        // Accumulate null-space G_keep on general anchor prompts
+        PrefillHook keep_hook;
+        keep_hook.on_linear = [&](int hl, int, HookMatrix hm, const void* x, bool x_f32, const void*, bool, int T, int,
+                                  int, cudaStream_t st) {
+          if (hl != l) return;
+          for (std::size_t si = 0; si < stage.size(); ++si) {
+            if (stage[si].hm == hm) solvers[si]->add_keep(x, x_f32, T, 0, 1, st);
+          }
+        };
+        for (const auto& kp : keep_prompts) gen_->prefill_with_hook(kp, &keep_hook, &chunk_pos);
+
+        // Accumulate G_edit and B = X_student^T (Y_teacher - Y_student) on aligned tail_tokens
+        std::map<std::pair<std::size_t, int>, std::size_t> y_offsets;
+        PrefillHook edit_hook;
+        edit_hook.on_linear = [&](int hl, int hp, HookMatrix hm, const void* x, bool x_f32, const void* y, bool y_f32,
+                                  int T, int, int d_out, cudaStream_t st) {
+          if (hl != l) return;
+          const int g_lo = std::max(chunk_pos, cur_tail_start);
+          const int g_hi = chunk_pos + T;
+          if (g_lo >= g_hi) return;
+          const int local_start = g_lo - chunk_pos;
+          const int cnt = g_hi - g_lo;
+          for (std::size_t si = 0; si < stage.size(); ++si) {
+            if (stage[si].hm != hm) continue;
+            const auto it = teacher_y.find({l, hp, int(hm), cur_pair});
+            if (it == teacher_y.end()) continue;
+            std::size_t& off = y_offsets[{si, hp}];
+            if (off + std::size_t(cnt) * d_out <= it->second.size()) {
+              solvers[si]->add_edit(x, x_f32, y, y_f32, it->second.data() + off, T, local_start, 1, st);
+              off += std::size_t(cnt) * d_out;
+            }
+          }
+        };
+        for (int i = 0; i < int(pairs.size()); ++i) {
+          cur_pair = i;
+          cur_tail_start = std::max(0, int(pairs[i].student_ids.size()) - pairs[i].tail_tokens);
+          y_offsets.clear();
+          gen_->prefill_with_hook(pairs[i].student_ids, &edit_hook, &chunk_pos);
+        }
+
+        for (std::size_t si = 0; si < stage.size(); ++si) {
+          const auto& ms = stage[si];
+          const float lk = ms.is_gate ? lam_keep * 0.7f : lam_keep;
+          const float* dW = solvers[si]->solve(lk, ridge_frac, s);
+          if (dW) {
+            const double rel = es_->apply_delta_slice(ms.es_name, ms.row_off, ms.rows, ms.cols, dW, max_rel, s);
+            ++stats.n_matrices;
+            sum_rel += rel;
+            stats.max_rel = std::max(stats.max_rel, rel);
+          }
+        }
+      }
+    }
+
+    gen_->set_loop_passes(saved_passes);
+    stats.mean_rel = stats.n_matrices > 0 ? sum_rel / double(stats.n_matrices) : 0.0;
+    stats.sec = seconds_since(t0);
+    return stats;
+  }
+
+  FpSolveStats fp_distill_pass4_to_3(const std::vector<std::vector<std::int32_t>>& verified_seqs,
+                                     const std::vector<std::vector<std::int32_t>>& keep_prompts, float lam_keep,
+                                     float ridge_frac, float max_rel, int layer_lo, int layer_hi) override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    const auto t0 = std::chrono::steady_clock::now();
+    const int saved_passes = gen_->loop_passes();
+    const cudaStream_t s = gen_->runtime().stream();
+    layer_lo = std::max(LOOP_START, layer_lo);
+    layer_hi = std::min(LAYERS, layer_hi);
+
+    // 1. Capture 4-pass final-pass outputs (p == 3 in loop layers, p == 0 in L18..23) on verified sequences
+    gen_->set_loop_passes(4);
+    const int stride = 2;
+    std::map<std::tuple<int, int, int>, std::vector<float>> target_y4;
+    int cur_seq = 0;
+    PrefillHook cap_hook;
+    cap_hook.on_linear = [&](int l, int p, HookMatrix hm, const void*, bool, const void* y, bool y_f32, int T, int,
+                             int d_out, cudaStream_t st) {
+      if (l < layer_lo || l >= layer_hi) return;
+      const int want_p = is_loop_layer(l) ? 3 : 0;
+      if (p != want_p) return;
+      const int n_sel = (T > 0) ? ((T - 1) / stride + 1) : 0;
+      if (n_sel <= 0) return;
+      auto& vec = target_y4[{l, int(hm), cur_seq}];
+      const std::size_t prev = vec.size();
+      vec.resize(prev + std::size_t(n_sel) * d_out);
+      capture_rows_to_host(y, y_f32, T, d_out, 0, stride, vec.data() + prev, st);
+    };
+    for (int i = 0; i < int(verified_seqs.size()); ++i) {
+      cur_seq = i;
+      gen_->prefill_with_hook(verified_seqs[i], &cap_hook);
+    }
+
+    // 2. Switch to 3-pass and align Pass-3 outputs -> captured Pass-4 targets while protecting keep_prompts
+    gen_->set_loop_passes(3);
+    FpSolveStats stats;
+    double sum_rel = 0.0;
+    for (int l = layer_lo; l < layer_hi; ++l) {
+      const int edit_p = is_loop_layer(l) ? 2 : 0;
+      for (const auto& stage : layer_stages(l)) {
+        std::vector<std::unique_ptr<NullspaceRidgeSolver>> solvers;
+        solvers.reserve(stage.size());
+        for (const auto& ms : stage) {
+          auto sv = std::make_unique<NullspaceRidgeSolver>();
+          sv->reset(ms.cols, ms.rows, s);
+          solvers.push_back(std::move(sv));
+        }
+        PrefillHook keep_hook;
+        keep_hook.on_linear = [&](int hl, int, HookMatrix hm, const void* x, bool x_f32, const void*, bool, int T, int,
+                                  int, cudaStream_t st) {
+          if (hl != l) return;
+          for (std::size_t si = 0; si < stage.size(); ++si) {
+            if (stage[si].hm == hm) solvers[si]->add_keep(x, x_f32, T, 0, stride, st);
+          }
+        };
+        for (const auto& kp : keep_prompts) gen_->prefill_with_hook(kp, &keep_hook);
+
+        std::vector<std::size_t> y_offsets(stage.size(), 0);
+        PrefillHook edit_hook;
+        edit_hook.on_linear = [&](int hl, int hp, HookMatrix hm, const void* x, bool x_f32, const void* y, bool y_f32,
+                                  int T, int, int d_out, cudaStream_t st) {
+          if (hl != l || hp != edit_p) return;
+          for (std::size_t si = 0; si < stage.size(); ++si) {
+            if (stage[si].hm != hm) continue;
+            const auto it = target_y4.find({l, int(hm), cur_seq});
+            if (it == target_y4.end()) continue;
+            const int n_sel = (T > 0) ? ((T - 1) / stride + 1) : 0;
+            if (y_offsets[si] + std::size_t(n_sel) * d_out <= it->second.size()) {
+              solvers[si]->add_edit(x, x_f32, y, y_f32, it->second.data() + y_offsets[si], T, 0, stride, st);
+              y_offsets[si] += std::size_t(n_sel) * d_out;
+            }
+          }
+        };
+        for (int i = 0; i < int(verified_seqs.size()); ++i) {
+          cur_seq = i;
+          std::fill(y_offsets.begin(), y_offsets.end(), 0);
+          gen_->prefill_with_hook(verified_seqs[i], &edit_hook);
+        }
+
+        for (std::size_t si = 0; si < stage.size(); ++si) {
+          const auto& ms = stage[si];
+          const float lk = ms.is_gate ? lam_keep * 0.7f : lam_keep;
+          const float* dW = solvers[si]->solve(lk, ridge_frac, s);
+          if (dW) {
+            const double rel = es_->apply_delta_slice(ms.es_name, ms.row_off, ms.rows, ms.cols, dW, max_rel, s);
+            ++stats.n_matrices;
+            sum_rel += rel;
+            stats.max_rel = std::max(stats.max_rel, rel);
+          }
+        }
+      }
+    }
+
+    gen_->set_loop_passes(saved_passes);
+    stats.mean_rel = stats.n_matrices > 0 ? sum_rel / double(stats.n_matrices) : 0.0;
+    stats.sec = seconds_since(t0);
+    return stats;
   }
 
   double score_nll(std::span<const std::int32_t> prompt_ids, std::span<const std::int32_t> target_ids) override {

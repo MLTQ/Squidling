@@ -108,8 +108,11 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
   const float* mlp_w = f32p(abl.mlp_w);
   __nv_bfloat16* taps = bf16m(b.taps);
 
-  for (int v = 0; v < NUM_VISITS; ++v) {
-    const int l = VISITS[v].layer, p = VISITS[v].pass;
+  const LoopPlan& plan = st.plan;
+  const int last_pass = plan.num_passes - 1;
+  for (int v = 0; v < plan.num_visits; ++v) {
+    const int l = plan.visits[v].layer, p = plan.visits[v].pass;
+    const int av = plan.abl_visit[v];
     const Layer& layer = w.layers[l];
     const bool loop = is_loop_layer(l);
     const bool msgs = loop && p > 0;
@@ -125,10 +128,10 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     } else if (l == LOOP_START && p > 0) {
       hid = f32m(b.B1), base = f32p(b.B1), write = nullptr;
     } else {
-      hid = l == 6 ? f32m(b.B1) : l == 12 ? f32m(b.B2[p]) : l == 18 ? f32m(b.E[2]) : f32m(b.hid);
+      hid = l == 6 ? f32m(b.B1) : l == 12 ? f32m(b.B2[p]) : l == 18 ? f32m(b.E[last_pass]) : f32m(b.hid);
       base = f32p(b.part), write = f32p(b.y2);
     }
-    const int pv = prev_v >= 0 ? prev_v : 0;
+    const int pv = prev_v >= 0 ? plan.abl_visit[prev_v] : 0;
     const float* r_prev = mlp_dirs + std::size_t(pv) * H;
     const float* w_prev = mlp_w + 4 * std::size_t(pv);
     dense::MixParams msg_mix;  // message visits: launched together with the attention read (independent of it)
@@ -149,7 +152,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
         msgs ? mix_params(blocks, base, write, r_prev, w_prev, partial_out, queries, nullptr, nullptr, f32m(b.mixf))
              : mix_params(blocks, base, write, r_prev, w_prev, partial_out, l > 0 ? queries : nullptr,
                           f32p(layer.attn_norm_mix), bf16m(b.xin), nullptr);
-    if (tap < 3 && v == TAP_VISITS[tap]) {
+    if (tap < 3 && v == plan.tap_visits[tap]) {
       ap.new_bf16 = taps + std::size_t(tap) * H;
       ap.new_bf16_stride = std::int64_t(NUM_TAPS) * H;
       ++tap;
@@ -173,7 +176,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       kernels::sidecar::DecodeArgs sa;
       sa.proj = f32p(proj_out);
       sa.M = m;
-      sa.full_visit = FULL_INDEX[v];
+      sa.full_visit = plan.full_index[v];
       sa.q_scale = f32p(layer.q_scale);
       sa.r_scale = f32p(layer.r_scale);
       sa.k_conv = f32p(layer.k_static);
@@ -197,8 +200,8 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       a.workspace_size = attn_ws_.bytes;
       a.out = bf16m(b.attn_out);
       if (layer.full) {
-        const int fi = FULL_INDEX[v];
-        const int anc = st.kv_loopdelta ? FULL_ANCHOR[fi] : -1;
+        const int fi = plan.full_index[v];
+        const int anc = st.kv_loopdelta ? plan.full_anchor[fi] : -1;
         a.k_conv = f32p(layer.k_static);
         a.v_conv = f32p(layer.v_static);
         a.k_cache = st.k_full_at(fi).data;
@@ -213,7 +216,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
         a.window = 0;
         a.log_scaling = true;
       } else {
-        const int ri = RING_INDEX[v];
+        const int ri = plan.ring_index[v];
         a.k_conv = f32p(layer.k_conv);
         a.v_conv = f32p(layer.v_conv);
         a.k_cache = st.k_ring_at(ri).data;
@@ -237,9 +240,9 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     if (boundary) mlp_blocks.push_back(hid);
     const float* mbase = boundary ? nullptr : hid;
     dense::MixParams mp =
-        msgs ? mix_params(mlp_blocks, mbase, f32p(b.y), attn_dirs + std::size_t(v) * H, attn_w + 4 * std::size_t(v), f32m(b.part),
+        msgs ? mix_params(mlp_blocks, mbase, f32p(b.y), attn_dirs + std::size_t(av) * H, attn_w + 4 * std::size_t(av), f32m(b.part),
                           &layer.mlp_query, nullptr, nullptr, f32m(b.mixm))
-             : mix_params(mlp_blocks, mbase, f32p(b.y), attn_dirs + std::size_t(v) * H, attn_w + 4 * std::size_t(v), f32m(b.part),
+             : mix_params(mlp_blocks, mbase, f32p(b.y), attn_dirs + std::size_t(av) * H, attn_w + 4 * std::size_t(av), f32m(b.part),
                           &layer.mlp_query, f32p(layer.mlp_norm1), bf16m(b.xm), nullptr);
     if (history) {  // b.hist_k/hist_v[v] = proj_out[:, K/V segment]
       int c = 0;
@@ -266,10 +269,11 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     prev_v = v;
   }
   // ---- final read; the same launch writes b.taps[:, 3] = b.xf
+  const int final_pv = plan.abl_visit[prev_v];
   const Tensor final_norm1 = rm(w.final_norm.data, DType::FP32, {1, H});
-  dense::MixParams fp = mix_params({f32p(b.B0), f32p(b.B1), f32p(b.B2[2]), f32p(b.E[2])}, f32p(b.part), f32p(b.y2),
-                                   mlp_dirs + std::size_t(prev_v) * H, mlp_w + 4 * std::size_t(prev_v), nullptr, &w.final_query,
-                                   f32p(final_norm1), bf16m(b.xf), nullptr);
+  dense::MixParams fp = mix_params({f32p(b.B0), f32p(b.B1), f32p(b.B2[last_pass]), f32p(b.E[last_pass])}, f32p(b.part),
+                                   f32p(b.y2), mlp_dirs + std::size_t(final_pv) * H, mlp_w + 4 * std::size_t(final_pv),
+                                   nullptr, &w.final_query, f32p(final_norm1), bf16m(b.xf), nullptr);
   fp.out_copy = taps + std::size_t(tap) * H;
   fp.out_copy_stride = std::int64_t(NUM_TAPS) * H;
   dense::mix(fp, pdl, stream);

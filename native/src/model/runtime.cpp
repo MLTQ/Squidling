@@ -35,13 +35,14 @@ struct Carve {
 };
 constexpr std::size_t carved(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-constexpr std::size_t kUndoBytes = carved(std::size_t(NUM_VISITS) * CONV_ROW_FLOATS * 4) +
-                                   2 * carved(std::size_t(NUM_SLIDING_VISITS) * KV_DIM * 2) +
-                                   carved(std::size_t(NUM_SLIDING_VISITS) * 8);
-constexpr std::size_t kBackupBytes = 2 * carved(std::size_t(NUM_VISITS) * 3 * KV_DIM * 4) +
-                                     2 * carved(std::size_t(NUM_VISITS) * 3 * HIDDEN * 4) +
-                                     2 * carved(std::size_t(NUM_SLIDING_VISITS) * kMaxWidth * KV_DIM * 2) +
-                                     carved(std::size_t(NUM_SLIDING_VISITS) * kMaxWidth * 8);
+std::size_t undo_bytes(int nv, int ns) {
+  return carved(std::size_t(nv) * CONV_ROW_FLOATS * 4) + 2 * carved(std::size_t(ns) * KV_DIM * 2) +
+         carved(std::size_t(ns) * 8);
+}
+std::size_t backup_bytes(int nv, int ns) {
+  return 2 * carved(std::size_t(nv) * 3 * KV_DIM * 4) + 2 * carved(std::size_t(nv) * 3 * HIDDEN * 4) +
+         2 * carved(std::size_t(ns) * kMaxWidth * KV_DIM * 2) + carved(std::size_t(ns) * kMaxWidth * 8);
+}
 
 }  // namespace
 
@@ -82,7 +83,11 @@ Runtime::Runtime(const RuntimeOptions& options, Weights weights, Ablation ablati
 
 void Runtime::init() {
   const RuntimeOptions& options = options_;
-  state_ = make_state(options.max_ctx, options.kv_fp8, options.kv_tq4, options.kv_loopdelta, options.kv_sidecar);
+  max_loop_passes_ = options.loop_passes;
+  state_ = make_state(options.max_ctx, options.kv_fp8, options.kv_tq4, options.kv_loopdelta, options.kv_sidecar,
+                      options.loop_passes);
+  const int nv = state_.plan.num_visits;
+  const int ns = state_.plan.num_sliding_visits;
   if (options.kv_sidecar) {
     int pri_dev = 0;
     CUDA_CHECK(cudaGetDevice(&pri_dev));
@@ -103,28 +108,28 @@ void Runtime::init() {
   for (cudaEvent_t& e : chain_done_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   chain_host_ = MappedHostBuffer(2 * sizeof(std::int32_t));
   for (int i = 0; i < 2; ++i) {
-    undo_storage_[i] = DeviceBuffer(kUndoBytes);
+    undo_storage_[i] = DeviceBuffer(undo_bytes(nv, ns));
     Carve c{static_cast<char*>(undo_storage_[i].p)};
-    undo_[i].conv = c.take<float>(std::size_t(NUM_VISITS) * CONV_ROW_FLOATS);
-    undo_[i].k = c.take<__nv_bfloat16>(std::size_t(NUM_SLIDING_VISITS) * KV_DIM);
-    undo_[i].v = c.take<__nv_bfloat16>(std::size_t(NUM_SLIDING_VISITS) * KV_DIM);
-    undo_[i].pos = c.take<std::int64_t>(NUM_SLIDING_VISITS);
+    undo_[i].conv = c.take<float>(std::size_t(nv) * CONV_ROW_FLOATS);
+    undo_[i].k = c.take<__nv_bfloat16>(std::size_t(ns) * KV_DIM);
+    undo_[i].v = c.take<__nv_bfloat16>(std::size_t(ns) * KV_DIM);
+    undo_[i].pos = c.take<std::int64_t>(ns);
   }
 
-  buffers_.emplace(1, make_buffers(1));
+  buffers_.emplace(1, make_buffers(1, options.loop_passes));
   history_[1] = false;
   if (options.spec) {
     for (int w : kVerifyWidths) {
-      buffers_.emplace(w, make_buffers(w));
+      buffers_.emplace(w, make_buffers(w, options.loop_passes));
       history_[w] = true;
       verify_widths_.push_back(w);
     }
-    backup_storage_ = DeviceBuffer(kBackupBytes);
+    backup_storage_ = DeviceBuffer(backup_bytes(nv, ns));
     Carve c{static_cast<char*>(backup_storage_.p)};
-    for (int i = 0; i < 4; ++i) backup_.conv[i] = c.take<float>(std::size_t(NUM_VISITS) * 3 * CONV_COLS[i]);
-    backup_.k = c.take<__nv_bfloat16>(std::size_t(NUM_SLIDING_VISITS) * kMaxWidth * KV_DIM);
-    backup_.v = c.take<__nv_bfloat16>(std::size_t(NUM_SLIDING_VISITS) * kMaxWidth * KV_DIM);
-    backup_.pos = c.take<std::int64_t>(std::size_t(NUM_SLIDING_VISITS) * kMaxWidth);
+    for (int i = 0; i < 4; ++i) backup_.conv[i] = c.take<float>(std::size_t(nv) * 3 * CONV_COLS[i]);
+    backup_.k = c.take<__nv_bfloat16>(std::size_t(ns) * kMaxWidth * KV_DIM);
+    backup_.v = c.take<__nv_bfloat16>(std::size_t(ns) * kMaxWidth * KV_DIM);
+    backup_.pos = c.take<std::int64_t>(std::size_t(ns) * kMaxWidth);
   }
   // every width reads its tokens from the shared buffer (set_inputs, chain_advance and the verify selector
   // write one place)
@@ -146,6 +151,22 @@ Runtime::~Runtime() {
 
 bool Runtime::has_width(int m) const { return buffers_.count(m) != 0; }
 
+void Runtime::set_loop_passes(int passes) {
+  if (passes < 1 || passes > max_loop_passes_) {
+    throw std::invalid_argument("set_loop_passes: " + std::to_string(passes) + " outside 1.." +
+                                std::to_string(max_loop_passes_));
+  }
+  if (passes == state_.plan.num_passes) return;
+  if (state_.kv_sidecar) throw std::invalid_argument("set_loop_passes: not supported with --kv-sidecar");
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  state_.plan = make_loop_plan(passes);
+  for (auto& [m, b] : buffers_) b.num_passes = passes;
+  for (auto& [m, exec] : graphs_) cudaGraphExecDestroy(exec);
+  graphs_.clear();
+  for (const auto& [m, history] : history_) capture(m, history);
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
 std::span<const int> Runtime::verify_widths() const { return verify_widths_; }
 
 Buffers& Runtime::buffers(int m) {
@@ -163,6 +184,8 @@ StatePtrs Runtime::state_ptrs() const {
   p.k_ring = ptr<__nv_bfloat16>(state_.k_ring);
   p.v_ring = ptr<__nv_bfloat16>(state_.v_ring);
   p.ring_pos = ptr<std::int64_t>(state_.ring_pos);
+  p.num_visits = state_.plan.num_visits;
+  p.num_sliding = state_.plan.num_sliding_visits;
   return p;
 }
 
@@ -280,7 +303,7 @@ std::size_t Runtime::full_rows_bytes(int n) const {
     throw std::invalid_argument("full_rows_bytes: n = " + std::to_string(n) + " outside [0, max_ctx = " +
                                 std::to_string(options_.max_ctx) + "]");
   std::size_t row_sum = 0;
-  for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) row_sum += state_.full_row_bytes[fi];
+  for (int fi = 0; fi < state_.plan.num_full_visits; ++fi) row_sum += state_.full_row_bytes[fi];
   const std::size_t rows = state_.kv_sidecar ? std::size_t((n + 15) / 16) * 16 : std::size_t(n);
   return 2 * row_sum * rows;
 }
@@ -293,7 +316,7 @@ void Runtime::save_full_rows(void* dst, int n) {
   }
   char* p = static_cast<char*>(dst);
   for (const Tensor* t : {&state_.k_full, &state_.v_full}) {
-    for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+    for (int fi = 0; fi < state_.plan.num_full_visits; ++fi) {
       const std::size_t w = std::size_t(n) * state_.full_row_bytes[fi];
       CUDA_CHECK(cudaMemcpyAsync(p, static_cast<const char*>(t->data) + state_.full_off[fi], w, cudaMemcpyDefault,
                                  stream_));
@@ -310,7 +333,7 @@ void Runtime::restore_full_rows(const void* src, int n) {
   }
   const char* p = static_cast<const char*>(src);
   for (const Tensor* t : {&state_.k_full, &state_.v_full}) {
-    for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+    for (int fi = 0; fi < state_.plan.num_full_visits; ++fi) {
       const std::size_t w = std::size_t(n) * state_.full_row_bytes[fi];
       CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(t->data) + state_.full_off[fi], p, w, cudaMemcpyDefault, stream_));
       p += w;

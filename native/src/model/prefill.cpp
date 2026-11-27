@@ -32,12 +32,13 @@ const __nv_bfloat16* bf16p(const Tensor& t) { return static_cast<const __nv_bflo
 const __nv_bfloat16* bf16p(const void* p) { return static_cast<const __nv_bfloat16*>(p); }
 
 // fast.Buffers.blocks
-std::vector<const float*> blocks_of(int l, int p, const float* B0, const float* B1, float* const* B2, float* const* E) {
+std::vector<const float*> blocks_of(int l, int p, int last_pass, const float* B0, const float* B1, float* const* B2,
+                                    float* const* E) {
   if (l < 1) return {};
   if (l < 7) return {B0};
   if (l < 13) return {B0, B1};
-  if (l < 19) return {B0, B1, B2[l < LOOP_END ? p : 2]};
-  return {B0, B1, B2[2], E[2]};
+  if (l < 19) return {B0, B1, B2[l < LOOP_END ? p : last_pass]};
+  return {B0, B1, B2[last_pass], E[last_pass]};
 }
 
 }  // namespace
@@ -59,7 +60,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   auto bf16 = [&](std::size_t n) { return static_cast<__nv_bfloat16*>(alloc(n * 2)); };
   auto i32 = [&](std::size_t n) { return static_cast<int*>(alloc(n * 4)); };
   B0_ = f32(C * H), B1_ = f32(C * H);
-  for (int p = 0; p < PASSES; ++p) B2_[p] = f32(C * H), E_[p] = f32(C * H);
+  for (int p = 0; p < MAX_PASSES; ++p) B2_[p] = f32(C * H), E_[p] = f32(C * H);
   hid_ = f32(C * H), part_ = f32(C * H), y_ = f32(C * H), y2_ = f32(C * H);
   xin_ = bf16(3 * C * H), xm_ = bf16(C * H), xf_ = bf16(C * H);
   mixf_ = f32(3 * C * H), msgs_ = f32(4 * C * H), mixm_ = f32(C * H);
@@ -105,7 +106,7 @@ const float* const* Prefiller::block_table(const std::vector<const float*>& bloc
 }
 
 void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, float* logits, Tensor* taps,
-                    std::span<const EmbedRows> rows) {
+                    std::span<const EmbedRows> rows, const PrefillHook* hook) {
   if (T < 1 || T > max_chunk_) throw std::invalid_argument("Prefiller::run: T outside 1..max_chunk");
   if (pos0 < 0 || pos0 + T > st.max_ctx)
     throw std::invalid_argument("context " + std::to_string(pos0 + T) + " exceeds max_ctx " +
@@ -146,16 +147,32 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     return wscratch_;
   };
   // message_gate for G gates: h_g, msg_g fp32 [T, H] -> out bf16 [G, T, H] = bf16(rms_norm(gated) * norm_w[g])
-  auto gates = [&](const pk::GateRows& rows, int G, const Tensor& down, const Tensor& forget16, const Tensor& gain16,
-                   const float* norm_w, __nv_bfloat16* out) {
+  auto gates = [&](int l, int p, bool is_qkv, const pk::GateRows& rows, int G, const Tensor& down,
+                   const Tensor& forget16, const Tensor& gain16, const float* norm_w, __nv_bfloat16* out) {
     pk::gate_inputs(rows, G, T, gin_, s);
     for (int g = 0; g < G; ++g) {
+      const __nv_bfloat16* x_down = gin_ + std::size_t(g) * T * 2 * H;
       const __nv_bfloat16* gd = bf16p(down) + std::size_t(g) * GATE_RANK * 2 * H;
-      gemm_->run(gin_ + std::size_t(g) * T * 2 * H, 2 * H, gd, 2 * H, g16_, GATE_RANK, false, T, GATE_RANK, 2 * H, s);
+      gemm_->run(x_down, 2 * H, gd, 2 * H, g16_, GATE_RANK, false, T, GATE_RANK, 2 * H, s);
+      if (hook && hook->on_linear) {
+        const HookMatrix m = is_qkv ? static_cast<HookMatrix>(int(HookMatrix::QkvGateDown0) + g)
+                                    : HookMatrix::MlpGateDown;
+        hook->on_linear(l, p, m, x_down, false, g16_, false, T, 2 * H, GATE_RANK, s);
+      }
       gemm_->run(g16_, GATE_RANK, bf16p(forget16) + std::size_t(g) * H * GATE_RANK, GATE_RANK, fpre_, H, true, T, H,
                  GATE_RANK, s);
+      if (hook && hook->on_linear) {
+        const HookMatrix m = is_qkv ? static_cast<HookMatrix>(int(HookMatrix::QkvGateForget0) + g)
+                                    : HookMatrix::MlpGateForget;
+        hook->on_linear(l, p, m, g16_, false, fpre_, true, T, GATE_RANK, H, s);
+      }
       gemm_->run(g16_, GATE_RANK, bf16p(gain16) + std::size_t(g) * H * GATE_RANK, GATE_RANK, gpre_, H, true, T, H,
                  GATE_RANK, s);
+      if (hook && hook->on_linear) {
+        const HookMatrix m = is_qkv ? static_cast<HookMatrix>(int(HookMatrix::QkvGateGain0) + g)
+                                    : HookMatrix::MlpGateGain;
+        hook->on_linear(l, p, m, g16_, false, gpre_, true, T, GATE_RANK, H, s);
+      }
       pk::gate_apply(rows.h[g], rows.msg[g], fpre_, gpre_, norm_w + std::size_t(g) * H, T, out + std::size_t(g) * slab,
                      s);
     }
@@ -171,13 +188,16 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
   }
   int prev_v = -1;
   int tap = 0;
+  const LoopPlan& plan = st.plan;
+  const int last_pass = plan.num_passes - 1;
 
-  for (int v = 0; v < NUM_VISITS; ++v) {
-    const int l = VISITS[v].layer, p = VISITS[v].pass;
+  for (int v = 0; v < plan.num_visits; ++v) {
+    const int l = plan.visits[v].layer, p = plan.visits[v].pass;
+    const int av = plan.abl_visit[v];
     const Layer& layer = w.layers[l];
     const bool msgs = is_loop_layer(l) && p > 0;
     const bool boundary = l % BLOCK == 0;
-    const std::vector<const float*> blocks = blocks_of(l, p, B0_, B1_, B2_, E_);
+    const std::vector<const float*> blocks = blocks_of(l, p, last_pass, B0_, B1_, B2_, E_);
 
     // ---- hidden entering this visit (the previous MLP write applied), stored where it is a block
     float* hid;
@@ -188,10 +208,10 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     } else if (l == LOOP_START && p > 0) {
       hid = B1_, base = B1_, write = nullptr;
     } else {
-      hid = l == 6 ? B1_ : l == 12 ? B2_[p] : l == 18 ? E_[2] : hid_;
+      hid = l == 6 ? B1_ : l == 12 ? B2_[p] : l == 18 ? E_[last_pass] : hid_;
       base = part_, write = y2_;
     }
-    const int pv = prev_v >= 0 ? prev_v : 0;
+    const int pv = prev_v >= 0 ? plan.abl_visit[prev_v] : 0;
     const float* r_prev = mlp_dirs + std::size_t(pv) * H;
     const float* w_prev = mlp_w + 4 * std::size_t(pv);
     if (msgs) {
@@ -210,13 +230,13 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       mix(blocks, base, write, r_prev, w_prev, partial_out, queries, nq, nullptr, nullptr, mixf_);
       pk::GateRows rows;
       for (int g = 0; g < 3; ++g) rows.h[g] = mixf_ + (layer.full ? g : 0) * slab, rows.msg[g] = msgs_ + g * slab;
-      gates(rows, 3, layer.qkv_gate_down, layer.qkv_gate_forget16, layer.qkv_gate_gain16, f32p(layer.attn_norm3),
-            xin_);
+      gates(l, p, true, rows, 3, layer.qkv_gate_down, layer.qkv_gate_forget16, layer.qkv_gate_gain16,
+            f32p(layer.attn_norm3), xin_);
     } else {
       mix(blocks, base, write, r_prev, w_prev, partial_out, l > 0 ? queries : nullptr, l > 0 ? nq : 1,
           f32p(layer.attn_norm_mix), xin_, nullptr);
     }
-    if (tap < 3 && v == TAP_VISITS[tap]) {
+    if (tap < 3 && v == plan.tap_visits[tap]) {
       if (tap_out) pk::store_tap(hid, T, tap_out + std::size_t(tap) * H, std::int64_t(NUM_TAPS) * H, s);
       ++tap;
     }
@@ -265,7 +285,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       pk::conv_state_update(st.conv_k_at(v), proj_ + SEG_BEGIN[SEG_K], R, T, KV_DIM, s);
       pk::conv_state_update(st.conv_v_at(v), proj_ + SEG_BEGIN[SEG_V], R, T, KV_DIM, s);
       kernels::sidecar::PrefillArgs sp;
-      sp.full_visit = FULL_INDEX[v];
+      sp.full_visit = plan.full_index[v];
       sp.pos0 = pos0;
       sp.T = T;
       sp.proj = proj_;
@@ -278,8 +298,8 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       st.sidecar->prefill(sp, s);
     } else {
       if (layer.full) {
-        const int fi = FULL_INDEX[v];
-        const int anc = st.kv_loopdelta ? FULL_ANCHOR[fi] : -1;
+        const int fi = plan.full_index[v];
+        const int anc = st.kv_loopdelta ? plan.full_anchor[fi] : -1;
         const bool is_ld2 = st.kv_loopdelta && anc >= 0;
         const bool is_tq4 = st.kv_tq4 || (st.kv_loopdelta && anc < 0);
         const std::size_t row_bytes = st.full_row_bytes[fi];
@@ -298,7 +318,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
         at.kpos = nullptr, at.bounds = nullptr, at.L = pos0 + T;
         at.window = 0;
       } else {
-        const int ri = RING_INDEX[v];
+        const int ri = plan.ring_index[v];
         auto* k_ring = static_cast<__nv_bfloat16*>(st.k_ring_at(ri).data);
         auto* v_ring = static_cast<__nv_bfloat16*>(st.v_ring_at(ri).data);
         std::int64_t* ring_pos = st.ring_pos_at(ri);
@@ -323,6 +343,9 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     // ---- output projection + post-attention conv
     const __nv_bfloat16* wo = bf16_rows(layer.wo);
     gemm_->run(attn_out_, HEADS * HEAD_DIM, wo, HEADS * HEAD_DIM, wo_out_, H, false, T, H, HEADS * HEAD_DIM, s);
+    if (hook && hook->on_linear) {
+      hook->on_linear(l, p, HookMatrix::Wo, attn_out_, false, wo_out_, false, T, HEADS * HEAD_DIM, H, s);
+    }
     pk::static_conv(wo_out_, H, T, H, f32p(layer.attn_conv), st.conv_attn_at(v), y_, s);
     pk::conv_state_update(st.conv_attn_at(v), wo_out_, H, T, H, s);
 
@@ -331,19 +354,22 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     if (boundary) mlp_blocks.push_back(hid);
     const float* mbase = boundary ? nullptr : hid;
     if (msgs) {
-      mix(mlp_blocks, mbase, y_, attn_dirs + std::size_t(v) * H, attn_w + 4 * std::size_t(v), part_, f32p(layer.mlp_query), 1, nullptr,
+      mix(mlp_blocks, mbase, y_, attn_dirs + std::size_t(av) * H, attn_w + 4 * std::size_t(av), part_, f32p(layer.mlp_query), 1, nullptr,
           nullptr, mixm_);
       pk::GateRows rows;
       rows.h[0] = mixm_, rows.msg[0] = msgs_ + 3 * slab;
-      gates(rows, 1, layer.mlp1_gate_down, layer.mlp1_gate_forget16, layer.mlp1_gate_gain16, f32p(layer.mlp_norm1),
-            xm_);
+      gates(l, p, false, rows, 1, layer.mlp1_gate_down, layer.mlp1_gate_forget16, layer.mlp1_gate_gain16,
+            f32p(layer.mlp_norm1), xm_);
     } else {
-      mix(mlp_blocks, mbase, y_, attn_dirs + std::size_t(v) * H, attn_w + 4 * std::size_t(v), part_, f32p(layer.mlp_query), 1,
+      mix(mlp_blocks, mbase, y_, attn_dirs + std::size_t(av) * H, attn_w + 4 * std::size_t(av), part_, f32p(layer.mlp_query), 1,
           f32p(layer.mlp_norm1), xm_, nullptr);
     }
 
     // ---- routed experts (model._moe_grouped) + post-MLP conv
     gemm_->run(xm_, H, bf16p(layer.router_bf16), H, router_logits_, EXPERTS, true, T, EXPERTS, H, s);
+    if (hook && hook->on_linear) {
+      hook->on_linear(l, p, HookMatrix::Router, xm_, false, router_logits_, true, T, H, EXPERTS, s);
+    }
     CUDA_CHECK(cudaMemsetAsync(counts_, 0, EXPERTS * sizeof(int), s));
     pk::moe_topk(router_logits_, f32p(layer.router_bias), T, idx_, wts_, counts_, s);
     const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_};
@@ -360,8 +386,9 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
   }
 
   // ---- final read, taps, head of the last row
-  mix({B0_, B1_, B2_[2], E_[2]}, part_, y2_, mlp_dirs + std::size_t(prev_v) * H, mlp_w + 4 * std::size_t(prev_v), nullptr,
-      f32p(w.final_query), 1, f32p(w.final_norm), xf_, nullptr);
+  const int final_pv = plan.abl_visit[prev_v];
+  mix({B0_, B1_, B2_[last_pass], E_[last_pass]}, part_, y2_, mlp_dirs + std::size_t(final_pv) * H,
+      mlp_w + 4 * std::size_t(final_pv), nullptr, f32p(w.final_query), 1, f32p(w.final_norm), xf_, nullptr);
   if (tap_out)
     CUDA_CHECK(cudaMemcpy2DAsync(tap_out + std::size_t(NUM_TAPS - 1) * H, std::size_t(NUM_TAPS) * H * 2, xf_,
                                  std::size_t(H) * 2, std::size_t(H) * 2, T, cudaMemcpyDeviceToDevice, s));
