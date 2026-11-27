@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Squidling
+Comment=Native loader, neural oscilloscope, and live affect steering instrument for Inkling-2-Mini
+Exec=squidling
+Icon=squidling
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=squidling

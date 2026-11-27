@@ -1,0 +1,23 @@
+pkgname=squidling
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='Native Qt Quick loader, telemetry oscilloscope, and live affect steering tool for Squidling'
+arch=('x86_64')
+license=('Apache-2.0')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland')
+makedepends=('gcc' 'make')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  ./bin/build
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 build/squidling "$pkgdir/usr/bin/squidling"
+  install -Dm644 ../LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$startdir/squidling.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/squidling.svg"
+  install -Dm644 "$startdir/squidling.desktop" "$pkgdir/usr/share/applications/squidling.desktop"
+}

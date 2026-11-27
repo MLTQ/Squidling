@@ -25,3 +25,8 @@ results/serve-*.log
 /.venv-deck
 deck/frontend/node_modules/
 deck/frontend/dist/
+# Native Qt Quick desktop loader build artifacts
+desktop/build/
+desktop/pkgbuild/pkg/
+desktop/pkgbuild/src/
+*.pkg.tar.*

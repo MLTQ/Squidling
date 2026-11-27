@@ -206,6 +206,22 @@ Squidling extends Inkling-2-Mini's DSpark Markov drafter with **CUDA-Graph Adapt
 
 ---
 
+## Native Desktop Loader (`desktop/` — C++20 + Qt6 Quick, `231 KB`)
+
+For a concise, zero-browser, instrument-grade local daemon loader, Squidling ships a native C++20 + Qt6 Quick desktop application (`desktop/build/squidling`, ~231 KB binary, zero Python/Electron overhead) that follows Omarchy themes and Hyprland corner rounding live:
+
+- **Engine Loader:** One-click profiles (`3P/4P 4090`, `3P/4P Sidecar 512K`), Loop Passes (`3|4|5`), Speculator (`Off|Linear|Tree`), KV Cache (`LD-TQ|TQ4|FP8|BF16`), Context (`32K..1M`), ES Overlay auto-scanner, VRAM budget estimator, live GPU chips, and exact CLI preview.
+- **Native 60 FPS Telemetry Oscilloscope (`TapScopeItem`):** Binds directly to `/tmp/squidling-taps.sock` (`AF_UNIX SOCK_DGRAM`) in C++ to render live 4-depth residual RMS traces, 64-bin activation spectrum, and 3D latent phase attractor.
+- **Live Zero-Restart Affect Steering (`<1 ms`):** Native HTTP hot-swap directly to `ingine-serve`'s `/v1/steering` (`Hybrid | Top-K Neurons | Vector`) + instant `-1 / 0 / +1` live probe.
+- **Keyboard-First:** `Space` Launch/Stop · `R` Restart · `1/2/3` Telemetry/Affect/Logs · `0` Reset Affects · `C` Copy CLI · `?` Shortcuts · `Q` Quit.
+
+```bash
+./desktop/bin/build        # compiles desktop/build/squidling (~231 KB)
+./desktop/bin/install      # Arch/Omarchy package install (adds launcher entry & icon)
+```
+
+---
+
 ## Quick Start
 
 ### Requirements
