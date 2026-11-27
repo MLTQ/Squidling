@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Squidling Control Deck — single-command FOSS launcher
+# Usage: ./squidling-deck [--host 127.0.0.1] [--port 7474] [--rebuild]
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENV_DIR="$REPO_DIR/.venv-deck"
+BACKEND_DIR="$REPO_DIR/deck/backend"
+FRONTEND_DIR="$REPO_DIR/deck/frontend"
+
+HOST="127.0.0.1"
+PORT="7474"
+REBUILD=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) HOST="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --rebuild) REBUILD=1; shift ;;
+    -h|--help)
+      echo "Usage: ./squidling-deck [--host 127.0.0.1] [--port 7474] [--rebuild]"
+      echo "Tip: pass --host 0.0.0.0 to access the Control Deck over Tailscale or LAN."
+      exit 0
+      ;;
+    *) echo "Unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+
+# 1. Ensure Python backend venv exists
+if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+  echo "[squidling-deck] creating Python environment in $VENV_DIR..."
+  if command -v uv >/dev/null 2>&1; then
+    uv venv "$VENV_DIR"
+    uv pip install --python "$VENV_DIR/bin/python" -r "$BACKEND_DIR/requirements.txt"
+  else
+    python3 -m venv "$VENV_DIR"
+    "$VENV_DIR/bin/pip" install -r "$BACKEND_DIR/requirements.txt"
+  fi
+fi
+
+# 2. Ensure frontend static bundle is built
+if [[ "$REBUILD" == "1" || ! -f "$FRONTEND_DIR/dist/index.html" ]]; then
+  echo "[squidling-deck] building frontend UI..."
+  (cd "$FRONTEND_DIR" && npm install && npm run build)
+fi
+
+echo ""
+echo "  Squidling Control Deck listening on http://${HOST}:${PORT}"
+echo "  Tap Socket: /tmp/squidling-taps.sock"
+echo ""
+
+cd "$BACKEND_DIR"
+exec "$VENV_DIR/bin/uvicorn" app:app --host "$HOST" --port "$PORT"

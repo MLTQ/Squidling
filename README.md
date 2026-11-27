@@ -126,6 +126,19 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 ./native/build/apps/serve/in
   --prefill-chunk 1024 --draft-ctx 8192 --spec --max-ctx 131072
 ```
 
+### 8. Squidling Control Deck UI (`./squidling-deck`)
+A self-hosted, FOSS web control deck ([deck/backend/](deck/backend/app.py) FastAPI + WebSocket + [deck/frontend/](deck/frontend/src/App.tsx) React/Vite) for running, inspecting, and evolving Squidling locally or over Tailscale/SSH:
+- **Chat & Thinking Lab:** Streams `/v1/chat/completions` with collapsible reasoning traces, effort pills (`none..high`), vision image attachments, TTFT / `tok/s` / DSpark acceptance readouts, and a docked live 3D Surprisal Sphere.
+- **Engine Deck:** One-click hardware presets (`Evolved 3-Pass 4090`, `Deep-Loop 4-Pass`, `Slim + 512K Sidecar`, `1M Sidecar`, `Base Clean`), live VRAM budget estimator vs `nvidia-smi` free VRAM, interactive switches for `--loop-passes 3|4|5`, `--es-weights`, KV compression, `--kv-sidecar`, `--tap-socket`, copyable CLI preview, and live `ingine-serve` console.
+- **Neural Scope (3D Surprisal & Latent Sphere + 4-Depth Oscilloscope):** Inspired by Ponderer's 3D wireframe Surprisal Monitor (`token_monitor.rs`) and supercharged with live `ingine-serve --tap-socket` 4-depth `bf16 [4, 2304]` residual activation taps — interactive orbit/zoom/hover-inspect 3D latent trajectories, 4-depth RMS waveform oscilloscope, cross-depth loop convergence meters, 32-band activation spectrum, DSpark 7-slot acceptance bar, and dual-GPU thermal/power/VRAM gauges.
+- **RSI & Overlays Studio:** Auto-discovers all `es_runs/**/*.safetensors` overlays with before→after 4-pillar audit cards, SVG learning-curve charts, one-click **"Load in Engine"**, and a launcher for 4-pillar Hybrid RSI & `SKILL.md` tool-internalization runs.
+
+```bash
+# Single-command FOSS launcher (auto-creates .venv-deck, builds frontend, opens on :7474)
+./squidling-deck                     # http://127.0.0.1:7474
+./squidling-deck --host 0.0.0.0      # accessible over Tailscale / LAN
+```
+
 #### Measured Multi-GPU Benchmarks (RTX 4090 + RTX 2070 SUPER, LoopDelta-TQ, 16-Token Tiled + `m16n8k8` Tensor Cores)
 
 - **Needle-in-a-Haystack (70,642 tokens, passphrase buried at 35% depth, full Slim+Fast stack):**

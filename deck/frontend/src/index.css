@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --bg-abyss: #050a11;
+  --bg-panel: #09111d;
+  --bg-card: #0e192a;
+  --border-hairline: rgba(45, 226, 230, 0.14);
+  --border-subtle: rgba(148, 163, 184, 0.12);
+  --cyan-glow: #2de2e6;
+  --amber-hot: #f59e0b;
+  --coral-hot: #fb7185;
+  --emerald-ok: #10b981;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background:
+    radial-gradient(1200px 620px at 14% -10%, rgba(45, 226, 230, 0.07), transparent 62%),
+    radial-gradient(900px 540px at 88% 108%, rgba(56, 189, 248, 0.055), transparent 64%),
+    #050a11;
+}
+
+.deck-panel {
+  background: linear-gradient(180deg, rgba(11, 20, 34, 0.94), rgba(7, 13, 24, 0.96));
+  border: 1px solid var(--border-hairline);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.deck-card {
+  background: rgba(14, 25, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.13);
+}
+
+.deck-glow-cyan {
+  box-shadow: 0 0 0 1px rgba(45, 226, 230, 0.32), 0 0 22px rgba(45, 226, 230, 0.12);
+}
+
+.mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(5, 10, 17, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(45, 226, 230, 0.22);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(45, 226, 230, 0.42);
+}

@@ -19,3 +19,7 @@ results/serve-*.log
 /native/build*
 # squidling-es checkpoints and logs
 /es_runs
+# Squidling Control Deck runtime/build artifacts
+/.venv-deck
+deck/frontend/node_modules/
+deck/frontend/dist/
