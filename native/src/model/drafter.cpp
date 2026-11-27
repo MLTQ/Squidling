@@ -57,8 +57,8 @@ void* Drafter::alloc(std::size_t bytes) {
 }
 
 Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int max_ctx, cudaStream_t stream,
-                 int shortlist_rows)
-    : w_(w), stream_(stream), ctx_(std::min(max_ctx, DRAFT_CTX)) {
+                 int shortlist_rows, bool tree_mode)
+    : w_(w), stream_(stream), ctx_(std::min(max_ctx, DRAFT_CTX)), tree_mode_(tree_mode) {
   if (max_ctx < 2 * BLOCK) throw std::invalid_argument("Drafter: max_ctx must hold two blocks");
   head_ = {w.unembed.w.data, w.unembed.fp8() ? static_cast<const float*>(w.unembed.scale.data) : nullptr,
            w.unembed.rows()};
@@ -173,6 +173,12 @@ Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int m
   accept_.uniforms = f32s(GAMMA);
   accept_.ws = f32s(kd::sampled_accept_workspace_floats(V_));
   accept_.result = static_cast<kd::AcceptResult*>(alloc(sizeof(kd::AcceptResult)));
+  accept_.tree_result = static_cast<kernels::TreeAcceptResult*>(alloc(sizeof(kernels::TreeAcceptResult)));
+  tree_build_ = static_cast<kd::TreeBuildState*>(alloc(sizeof(kd::TreeBuildState)));
+  tree_plan_ = static_cast<kernels::TreePlan*>(alloc(sizeof(kernels::TreePlan)));
+  CUDA_CHECK(cudaMemsetAsync(accept_.tree_result, 0, sizeof(kernels::TreeAcceptResult), stream_));
+  CUDA_CHECK(cudaMemsetAsync(tree_build_, 0, sizeof(kd::TreeBuildState), stream_));
+  CUDA_CHECK(cudaMemsetAsync(tree_plan_, 0, sizeof(kernels::TreePlan), stream_));
 
   reset();
   CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -503,12 +509,21 @@ void Drafter::run_layers(int bucket) {
   kdense::proj(h, GAMMA, short_head_, seg_short_, 1, base_, true, stream_);
   kd::topk_candidates(base_, GAMMA, short_head_.rows, short_map_, cand_val_, cand_idx_, topk_ws_, stream_);
   kd::markov_pre(rnn_w_, h, f_rnn_, part_, stream_);
-  for (int i = 0; i < GAMMA; ++i) {
-    kd::markov_step(i, rnn_w_, rnn_b_, w1_, part_, picks_, cand_idx_, params_, state_, latent_, stream_);
-    kd::markov_logits(i, fold_w_, fold_b_, cand_val_, cand_idx_, latent_, params_, cand_logits_, picks_, stream_);
+  if (tree_mode_) {
+    for (int s = 0; s < GAMMA; ++s) {
+      kd::markov_tree_step(s, rnn_w_, rnn_b_, w1_, part_, params_, tree_build_, state_, latent_, stream_);
+      kd::markov_tree_logits_and_pick(s, fold_w_, fold_b_, cand_val_, cand_idx_, latent_, params_, tree_build_,
+                                      cand_logits_, stream_);
+    }
+    kd::markov_tree_finalize(tree_build_, params_, tree_plan_, tokens_, conf_, stream_);
+  } else {
+    for (int i = 0; i < GAMMA; ++i) {
+      kd::markov_step(i, rnn_w_, rnn_b_, w1_, part_, picks_, cand_idx_, params_, state_, latent_, stream_);
+      kd::markov_logits(i, fold_w_, fold_b_, cand_val_, cand_idx_, latent_, params_, cand_logits_, picks_, stream_);
+    }
+    kd::markov_finish(cand_idx_, cand_logits_, picks_, prev_cand_, draft_logits_, V_, tokens_, conf_, qstats_, params_,
+                      stream_);
   }
-  kd::markov_finish(cand_idx_, cand_logits_, picks_, prev_cand_, draft_logits_, V_, tokens_, conf_, qstats_, params_,
-                    stream_);
 }
 
 // the smallest bucket holding the block; the whole ring once the context reaches it (and without graphs)

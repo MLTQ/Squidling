@@ -16,6 +16,8 @@
 //   (TQ4 or closed-loop LD2 against the pass-0 anchor), and runs Turing/Ada WMMA FP16->FP32 FlashAttention.
 #pragma once
 
+#include "kernels/common/tree.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -43,6 +45,7 @@ struct DecodeArgs {
   float* conv_v_state = nullptr;     // [3, 1024] FP32 on primary GPU (updated in place)
   const std::int64_t* pos = nullptr; // [1] int64 on primary GPU
   __nv_bfloat16* out = nullptr;      // [M, 24, 128] BF16 on primary GPU
+  const kernels::TreePlan* tree = nullptr;  // optional tree mask/depth/conv plan for M > 1
 };
 
 struct PrefillArgs {
@@ -83,6 +86,9 @@ class Sidecar {
 
   // CUDA-graph capturable full-attention decode step (single kernel + PCIe atomic doorbell).
   void decode(const DecodeArgs& args, cudaStream_t primary_stream);
+
+  // CUDA-graph capturable tree path compaction across all full-attention KV caches on the sidecar GPU.
+  void compact_tree(const std::int64_t* pos, const kernels::TreeAcceptResult* res, cudaStream_t primary_stream);
 
   // Synchronous full-attention prefill chunk on the sidecar GPU.
   void prefill(const PrefillArgs& args, cudaStream_t primary_stream);

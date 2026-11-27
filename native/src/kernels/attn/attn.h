@@ -4,6 +4,8 @@
 // Always launched with programmatic dependent launch (as the Python binding does); graph capturable.
 #pragma once
 
+#include "kernels/common/tree.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -37,6 +39,7 @@ struct DecodeArgs {
   void* workspace = nullptr;        // workspace_bytes(M) bytes, zeroed once at allocation
   std::size_t workspace_size = 0;
   __nv_bfloat16* out = nullptr;     // bf16 [M, 3072]
+  const kernels::TreePlan* tree = nullptr;  // optional tree mask/depth/conv plan for M > 1
 };
 
 // Bytes of workspace attn_decode needs for up to max_m tokens: a counter (zero the workspace once; the

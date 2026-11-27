@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
   int max_ctx = 32768, prefill_chunk = 3072, draft_ctx = 65536, experts_fp4 = 0, loop_passes = 3, tokens = 512,
       runs = 3, long_prompt = 0, needle_tokens = 0, forced_items = 0, forced_skip = 0, forced_free = -1;
   bool dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, embed_cpu = false,
-       spec = false;
+       spec = false, spec_tree = false;
   double spec_threshold = 0.8, temperature = 0.0;
 
   ingine::serve::ArgParser ap("ingine-bench",
@@ -166,6 +166,7 @@ int main(int argc, char** argv) {
   ap.option("--prefill-chunk", "", "Tokens per prefill chunk (default 3072; 1024 saves ~0.75 GB)", &prefill_chunk);
   ap.option("--draft-ctx", "", "Max global ring slots for DSpark drafter (default 65536)", &draft_ctx);
   ap.flag("--spec", "DSpark speculative decoding", &spec);
+  ap.flag("--spec-tree", "Adaptive best-first Markov tree speculation (with --spec)", &spec_tree);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
   ap.option("--temperature", "", "", &temperature);
@@ -202,6 +203,7 @@ int main(int argc, char** argv) {
     options.embed_cpu = embed_cpu;
     options.experts_fp4 = experts_fp4;
     options.spec = spec;
+    options.spec_tree = spec_tree;
     options.spec_threshold = float(spec_threshold);
     auto gen = ingine::model::make_generator(options);
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();

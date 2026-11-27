@@ -155,6 +155,8 @@ struct alignas(64) DecodeMailbox {
   std::int64_t pos0;
   std::int32_t status;
   std::int32_t pad;
+  std::uint64_t tree_depths;  // 8 x uint8 depth (or path[0..7] when visit == -2)
+  std::uint64_t tree_masks;   // 8 x uint8 ancestor bitmask (0 = linear)
 };
 
 struct alignas(64) DecodePayloadIn {
@@ -178,6 +180,7 @@ __global__ void sidecar_decode_bridge_kernel(const float* __restrict__ proj, con
                                              const float* __restrict__ v_conv, float* __restrict__ conv_k_state,
                                              float* __restrict__ conv_v_state, const long long* __restrict__ pos_ptr,
                                              std::uint16_t* __restrict__ out_bf16, int full_visit,
+                                             const kernels::TreePlan* __restrict__ tree,
                                              DecodeMailbox* __restrict__ mb, DecodePayloadIn* __restrict__ in_buf,
                                              const DecodePayloadOut* __restrict__ out_buf) {
   constexpr int NT = 256;
@@ -193,7 +196,10 @@ __global__ void sidecar_decode_bridge_kernel(const float* __restrict__ proj, con
   __syncthreads();
   const int p0 = static_cast<int>(s_p0);
 
-  auto tau_of = [&](int m) -> float { return 1.f + 0.1f * logf(fmaxf(float(p0 + m + 1) / 8192.f, 1.f)); };
+  auto tau_of = [&](int m) -> float {
+    const int dm = (M > 1 && tree) ? int(tree->depth[m]) : m;
+    return 1.f + 0.1f * logf(fmaxf(float(p0 + dm + 1) / 8192.f, 1.f));
+  };
 
   // 1. Q prep + FWHT forward rotation -> in_buf->q_rot[m, h, d]
   for (int row = warp; row < M * HQ; row += NT / 32) {
@@ -241,11 +247,20 @@ __global__ void sidecar_decode_bridge_kernel(const float* __restrict__ proj, con
       for (int m = 0; m < M; ++m) e[3 + m] = proj[std::size_t(m) * R_FULL + off + ch];
 #pragma unroll
       for (int m = 0; m < M; ++m) {
+        float e0 = e[m], e1 = e[m + 1], e2 = e[m + 2];
+        if constexpr (M > 1) {
+          if (tree) {
+            e0 = kernels::pick_reg(e, int(tree->conv_src[m][0]));
+            e1 = kernels::pick_reg(e, int(tree->conv_src[m][1]));
+            e2 = kernels::pick_reg(e, int(tree->conv_src[m][2]));
+          }
+        }
+        const float taps[4] = {e0, e1, e2, e[m + 3]};
         float o = 0.f;
 #pragma unroll
         for (int lag = 0; lag < 4; ++lag) {
           const float w = __fadd_rn(wt[lag * KV_DIM + ch], proj[std::size_t(m) * R_FULL + dyn_off + g * 4 + lag]);
-          o = __fadd_rn(o, __fmul_rn(w, e[m + 3 - lag]));
+          o = __fadd_rn(o, __fmul_rn(w, taps[3 - lag]));
         }
         sm_kv[m][ch] = bf16r_soft(__fmul_rn(__fadd_rn(o, e[m + 3]), INV_3));
       }
@@ -273,6 +288,17 @@ __global__ void sidecar_decode_bridge_kernel(const float* __restrict__ proj, con
     mb->visit = full_visit;
     mb->M = M;
     mb->pos0 = s_p0;
+    std::uint64_t dp = 0, mp = 0;
+    if constexpr (M > 1) {
+      if (tree) {
+        for (int k = 0; k < M; ++k) {
+          dp |= (std::uint64_t(std::uint8_t(tree->depth[k])) << (8 * k));
+          mp |= (std::uint64_t(tree->anc_mask[k]) << (8 * k));
+        }
+      }
+    }
+    mb->tree_depths = dp;
+    mb->tree_masks = mp;
     __threadfence_system();
     st_release_sys(&mb->req_seq, seq);
     while (ld_acquire_sys(&mb->done_seq) != seq) {
@@ -290,6 +316,71 @@ __global__ void sidecar_decode_bridge_kernel(const float* __restrict__ proj, con
     const float g = proj[std::size_t(m) * R_FULL + OFF_GATE + rem];
     const float gate = __fdividef(1.f, 1.f + __expf(-g));
     out_bf16[idx] = float_to_bf16_bits(o * gate);
+  }
+}
+
+__global__ void sidecar_compact_bridge_kernel(const long long* __restrict__ pos_ptr,
+                                              const kernels::TreeAcceptResult* __restrict__ res,
+                                              DecodeMailbox* __restrict__ mb) {
+  if (threadIdx.x != 0) return;
+  const int acc = res->accepted;
+  if (acc <= 0) return;
+  bool need = false;
+  std::uint64_t path_packed = 0;
+  for (int d = 0; d <= acc && d < MAX_M; ++d) {
+    const int nd = res->path[d];
+    if (nd != d) need = true;
+    path_packed |= (std::uint64_t(std::uint8_t(nd)) << (8 * d));
+  }
+  if (!need) return;
+  const std::uint32_t seq = mb->req_seq + 1u;
+  mb->visit = -2;
+  mb->M = acc;
+  mb->pos0 = ld_s64(pos_ptr);
+  mb->tree_depths = path_packed;
+  mb->tree_masks = 0;
+  __threadfence_system();
+  st_release_sys(&mb->req_seq, seq);
+  while (ld_acquire_sys(&mb->done_seq) != seq) {
+    __nanosleep(500);
+  }
+}
+
+template <bool IS_LD2>
+__global__ void sidecar_compact_kv_kernel(int p0, int acc, std::uint64_t path_packed, int num_tiles,
+                                          std::uint8_t* __restrict__ k_cache, std::uint8_t* __restrict__ v_cache) {
+  // Grid: (2 * HKV), Block: 64. Each (kv, head) compacts d = 1..acc sequentially (path[d] >= d -> in-place safe!).
+  const int kv = blockIdx.x / HKV;
+  const int g = blockIdx.x % HKV;
+  const int tid = threadIdx.x;
+  std::uint8_t* base = (kv ? v_cache : k_cache);
+  constexpr std::size_t tile_bytes = IS_LD2 ? kLd2TileBytes : kTq4TileBytes;
+  constexpr std::size_t code_bytes = IS_LD2 ? ld2::kHeadCodeBytes : tq4::kHeadCodeBytes;
+  constexpr std::size_t codes_off_end = IS_LD2 ? kLd2TileCodes : kTq4TileCodes;
+  std::uint8_t* head_base = base + std::size_t(g) * num_tiles * tile_bytes;
+
+  for (int d = 1; d <= acc; ++d) {
+    const int src_m = int((path_packed >> (8 * d)) & 0xffu);
+    if (src_m == d) continue;
+    const int src_row = p0 + src_m;
+    const int dst_row = p0 + d;
+    const std::uint8_t* st = head_base + std::size_t(src_row >> 4) * tile_bytes;
+    std::uint8_t* dt = head_base + std::size_t(dst_row >> 4) * tile_bytes;
+    const int ssub = src_row & 15;
+    const int dsub = dst_row & 15;
+    if (tid < int(code_bytes)) {
+      dt[dsub * code_bytes + tid] = st[ssub * code_bytes + tid];
+    }
+    if (tid == 0) {
+      if constexpr (IS_LD2) {
+        reinterpret_cast<std::uint32_t*>(dt + codes_off_end)[dsub] =
+            reinterpret_cast<const std::uint32_t*>(st + codes_off_end)[ssub];
+      } else {
+        reinterpret_cast<std::uint16_t*>(dt + codes_off_end)[dsub] =
+            reinterpret_cast<const std::uint16_t*>(st + codes_off_end)[ssub];
+      }
+    }
+    __syncthreads();
   }
 }
 
@@ -599,7 +690,7 @@ sidecar_decode_attn_tc_kernel(const float* __restrict__ q_rot, const float* __re
                               const float* __restrict__ rel_proj, const std::uint8_t* __restrict__ k_cache,
                               const std::uint8_t* __restrict__ v_cache, const std::uint8_t* __restrict__ k_anchor,
                               const std::uint8_t* __restrict__ v_anchor, int p0, int M, int num_tiles, int num_splits,
-                              float* __restrict__ part) {
+                              std::uint64_t tree_depths, std::uint64_t tree_masks, float* __restrict__ part) {
   constexpr int BK = 32;
   constexpr int KV_STRIDE = 136;
   constexpr int N_NT = TWO_ROW_GROUPS ? 2 : 1;  // 8-key tiles per warp (2=16 keys or 1=8 keys)
@@ -635,8 +726,11 @@ sidecar_decode_attn_tc_kernel(const float* __restrict__ q_rot, const float* __re
   const int r1 = r0 + 8;
   const int m0_r = min(r0, rows - 1) / GQA, h0_r = g * GQA + min(r0, rows - 1) % GQA;
   const int m1_r = min(r1, rows - 1) / GQA, h1_r = g * GQA + min(r1, rows - 1) % GQA;
-  const int qpos0 = p0 + m0_r;
-  const int qpos1 = p0 + m1_r;
+  const bool use_tree = (tree_masks != 0ull);
+  const int qpos0 = p0 + (use_tree ? int((tree_depths >> (8 * m0_r)) & 0xffu) : m0_r);
+  const int qpos1 = p0 + (use_tree ? int((tree_depths >> (8 * m1_r)) & 0xffu) : m1_r);
+  const std::uint32_t mask0 = use_tree ? std::uint32_t((tree_masks >> (8 * m0_r)) & 0xffu) : 0xffu;
+  const std::uint32_t mask1 = use_tree ? std::uint32_t((tree_masks >> (8 * m1_r)) & 0xffu) : 0xffu;
 
   // Load Q_rot (FP32 -> FP16) into MMA A-fragments q_reg[16][2]
   std::uint32_t q_reg[D / 8][2];
@@ -724,10 +818,14 @@ sidecar_decode_attn_tc_kernel(const float* __restrict__ q_rot, const float* __re
     for (int nt = 0; nt < N_NT; ++nt) {
       const int jk0 = j0 + key_base + nt * 8 + lt * 2;
       const int jk1 = jk0 + 1;
+      const int kp0 = (use_tree && jk0 >= p0 && jk0 < L) ? (p0 + int((tree_depths >> (8 * (jk0 - p0))) & 0xffu)) : jk0;
+      const int kp1 = (use_tree && jk1 >= p0 && jk1 < L) ? (p0 + int((tree_depths >> (8 * (jk1 - p0))) & 0xffu)) : jk1;
 
-      const int d00 = qpos0 - jk0, d01 = qpos0 - jk1;
-      const bool ok00 = (r0 < rows) && (jk0 < L) && (d00 >= 0);
-      const bool ok01 = (r0 < rows) && (jk1 < L) && (d01 >= 0);
+      const int d00 = qpos0 - kp0, d01 = qpos0 - kp1;
+      const bool ok00 = (r0 < rows) && (jk0 < L) && (d00 >= 0) &&
+                        (!use_tree || jk0 < p0 || (((mask0 >> (jk0 - p0)) & 1u) != 0u));
+      const bool ok01 = (r0 < rows) && (jk1 < L) && (d01 >= 0) &&
+                        (!use_tree || jk1 < p0 || (((mask0 >> (jk1 - p0)) & 1u) != 0u));
       float v00 = ok00 ? s_reg[nt][0] * QSCALE : -INFINITY;
       float v01 = ok01 ? s_reg[nt][1] * QSCALE : -INFINITY;
       if (maybe_rel) {
@@ -748,9 +846,11 @@ sidecar_decode_attn_tc_kernel(const float* __restrict__ q_rot, const float* __re
       s_reg[nt][1] = v01;
       mx0 = fmaxf(mx0, fmaxf(v00, v01));
 
-      const int d10 = qpos1 - jk0, d11 = qpos1 - jk1;
-      const bool ok10 = (r1 < rows) && (jk0 < L) && (d10 >= 0);
-      const bool ok11 = (r1 < rows) && (jk1 < L) && (d11 >= 0);
+      const int d10 = qpos1 - kp0, d11 = qpos1 - kp1;
+      const bool ok10 = (r1 < rows) && (jk0 < L) && (d10 >= 0) &&
+                        (!use_tree || jk0 < p0 || (((mask1 >> (jk0 - p0)) & 1u) != 0u));
+      const bool ok11 = (r1 < rows) && (jk1 < L) && (d11 >= 0) &&
+                        (!use_tree || jk1 < p0 || (((mask1 >> (jk1 - p0)) & 1u) != 0u));
       float v10 = ok10 ? s_reg[nt][2] * QSCALE : -INFINITY;
       float v11 = ok11 ? s_reg[nt][3] * QSCALE : -INFINITY;
       if (maybe_rel) {
@@ -1548,7 +1648,7 @@ struct Sidecar::Impl {
     cudaFreeHost(h_pf_sink);
   }
 
-  cudaError_t run_decode_on_sidecar(int fi, int M, int p0) {
+  cudaError_t run_decode_on_sidecar(int fi, int M, int p0, std::uint64_t tree_depths, std::uint64_t tree_masks) {
     const int anc = use_loopdelta ? full_anchor[fi] : -1;
     const bool is_ld2 = (anc >= 0);
 
@@ -1589,10 +1689,12 @@ struct Sidecar::Impl {
             dev_in->q_rot, dev_in->rel, rp, kc, vc, akc, avc, p0, M, num_tiles, num_splits, dec_part);
       } else if (M <= 5) {
         sidecar_decode_attn_tc_kernel<LD, false><<<dim3(num_splits, HKV), 128, 0, sc_stream>>>(
-            dev_in->q_rot, dev_in->rel, rp, kc, vc, akc, avc, p0, M, num_tiles, num_splits, dec_part);
+            dev_in->q_rot, dev_in->rel, rp, kc, vc, akc, avc, p0, M, num_tiles, num_splits, tree_depths, tree_masks,
+            dec_part);
       } else {
         sidecar_decode_attn_tc_kernel<LD, true><<<dim3(num_splits, HKV), 128, 0, sc_stream>>>(
-            dev_in->q_rot, dev_in->rel, rp, kc, vc, akc, avc, p0, M, num_tiles, num_splits, dec_part);
+            dev_in->q_rot, dev_in->rel, rp, kc, vc, akc, avc, p0, M, num_tiles, num_splits, tree_depths, tree_masks,
+            dec_part);
       }
     };
     if (is_ld2) launch_attn(std::true_type{});
@@ -1672,6 +1774,20 @@ struct Sidecar::Impl {
     return cudaStreamSynchronize(sc_stream);
   }
 
+  cudaError_t run_compact_tree_on_sidecar(int p0, int acc, std::uint64_t path_packed) {
+    for (int fi = 0; fi < num_full; ++fi) {
+      const bool is_ld2 = use_loopdelta && (full_anchor[fi] >= 0);
+      std::uint8_t* kc = k_full + full_off[fi];
+      std::uint8_t* vc = v_full + full_off[fi];
+      if (is_ld2) {
+        sidecar_compact_kv_kernel<true><<<2 * HKV, 64, 0, sc_stream>>>(p0, acc, path_packed, num_tiles, kc, vc);
+      } else {
+        sidecar_compact_kv_kernel<false><<<2 * HKV, 64, 0, sc_stream>>>(p0, acc, path_packed, num_tiles, kc, vc);
+      }
+    }
+    return cudaStreamSynchronize(sc_stream);
+  }
+
   void worker_loop() {
     cudaSetDevice(sidecar_dev);
     std::uint32_t last_seq = 0;
@@ -1683,7 +1799,10 @@ struct Sidecar::Impl {
         const int fi = mb->visit;
         const int M = mb->M;
         const int p0 = static_cast<int>(mb->pos0);
-        const cudaError_t err = run_decode_on_sidecar(fi, M, p0);
+        const std::uint64_t td = mb->tree_depths;
+        const std::uint64_t tm = mb->tree_masks;
+        const cudaError_t err =
+            (fi == -2) ? run_compact_tree_on_sidecar(p0, M, td) : run_decode_on_sidecar(fi, M, p0, td, tm);
         mb->status = static_cast<std::int32_t>(err);
         last_seq = req;
         __atomic_store_n(&mb->done_seq, req, __ATOMIC_RELEASE);
@@ -1736,7 +1855,7 @@ void Sidecar::decode(const DecodeArgs& a, cudaStream_t primary_stream) {
     constexpr int M = decltype(m_tag)::value;
     sidecar_decode_bridge_kernel<M><<<1, 256, 0, primary_stream>>>(
         a.proj, a.q_scale, a.r_scale, a.k_conv, a.v_conv, a.conv_k_state, a.conv_v_state, pos_ll, out_u16,
-        a.full_visit, impl_->mb, impl_->host_in, impl_->host_out);
+        a.full_visit, a.tree, impl_->mb, impl_->host_in, impl_->host_out);
   };
   switch (a.M) {
     case 1: launch(std::integral_constant<int, 1>{}); break;
@@ -1749,6 +1868,13 @@ void Sidecar::decode(const DecodeArgs& a, cudaStream_t primary_stream) {
     case 8: launch(std::integral_constant<int, 8>{}); break;
     default: throw std::invalid_argument("Sidecar::decode: M must be in 1..8");
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void Sidecar::compact_tree(const std::int64_t* pos, const kernels::TreeAcceptResult* res,
+                           cudaStream_t primary_stream) {
+  const auto* pos_ll = reinterpret_cast<const long long*>(pos);
+  sidecar_compact_bridge_kernel<<<1, 1, 0, primary_stream>>>(pos_ll, res, impl_->mb);
   CUDA_CHECK(cudaGetLastError());
 }
 

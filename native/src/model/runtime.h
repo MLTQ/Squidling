@@ -61,7 +61,8 @@ class Decoder {
   // fast.FastDecoder.decode: runs b.m consecutive tokens b.token at positions *pos, *pos + 1, ...;
   // logits in b.logits, taps in b.taps, conv inputs in b.hist_* when `history`. Graph capturable once it
   // ran eagerly for `b` (pointer tables are built on first use).
-  void decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream);
+  void decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream,
+              const kernels::TreePlan* tree = nullptr);
 
  private:
   const std::int64_t* block_table(const std::vector<const float*>& blocks);
@@ -181,9 +182,10 @@ class Runtime {
                            const std::function<void(cudaStream_t, int)>& branch);
   // Records width m's decode step, save_verify(*pos(), m) and rollback(*pos(), *accepted + 1, m) on `stream`
   // (positions and the accepted count read on the device).
-  void record_step(int m, cudaStream_t stream);
+  void record_step(int m, cudaStream_t stream, const kernels::TreePlan* tree = nullptr);
   void record_save_verify(int m, cudaStream_t stream);
   void record_rollback(int m, const std::int32_t* accepted, cudaStream_t stream);
+  void record_tree_rollback(int m, const kernels::TreeAcceptResult* res, cudaStream_t stream, bool compact_kv = true);
   std::int64_t* tokens() { return static_cast<std::int64_t*>(token_.p); }  // the shared int64 [8] input tokens
 
  private:

@@ -26,10 +26,15 @@ static_assert(sizeof(VerifyRecord::drafts) / sizeof(std::int32_t) == kd::GAMMA);
 
 Widths verify_widths(const Runtime& rt) {
   const std::span<const int> w = rt.verify_widths();
-  if (w.empty() || w.size() > 3) throw std::invalid_argument("SpecLoop: the runtime has no verify widths (spec off)");
+  if (w.empty() || w.size() > kernels::TREE_MAX_WIDTHS)
+    throw std::invalid_argument("SpecLoop: the runtime has no verify widths (spec off)");
   Widths r;
   r.n = int(w.size());
-  std::copy(w.begin(), w.end(), r.w);
+  for (int i = 0; i < r.n; ++i) {
+    r.w[i] = w[i];
+    // Empirically calibrated RTX 4090 MoE relative verify cost: ~8.0ms(M=2) -> ~14.5ms(M=8)
+    r.cost[i] = 0.73f + 0.135f * float(w[i]);
+  }
   if (r.w[r.n - 1] < kd::BLOCK) throw std::invalid_argument("SpecLoop: the widest verify call must hold a block");
   return r;
 }
@@ -46,14 +51,20 @@ SpecLoop::SpecLoop(Runtime& rt, Drafter& drafter)
   drafter.reset();
   width_.fill(0);
   const float threshold = rt.options().spec_threshold;
+  const bool tree_mode = drafter.tree_mode();
   verify_ = rt.capture_switch(
       [&](cudaStream_t s, cudaGraphConditionalHandle h) {
-        verify_select(draft_.conf, draft_.tokens, threshold, widths, rt_.tokens(), static_cast<std::int32_t*>(width_.p),
-                      h, s);
+        if (tree_mode) {
+          tree_verify_select(draft_.conf, draft_.tokens, threshold, widths, rt_.tokens(), drafter_.tree_plan(),
+                             static_cast<std::int32_t*>(width_.p), h, s);
+        } else {
+          verify_select(draft_.conf, draft_.tokens, threshold, widths, rt_.tokens(),
+                        static_cast<std::int32_t*>(width_.p), h, s);
+        }
       },
       [&](cudaStream_t s, int m) {
         rt_.record_save_verify(m, s);
-        rt_.record_step(m, s);
+        rt_.record_step(m, s, tree_mode ? drafter_.tree_plan() : nullptr);
       });
   // where a round's outcome lives on the device: after the acceptance the drafter commits the accepted
   // rows and drafts for the next anchor from these (one graph, no host round trip in between)
@@ -66,8 +77,8 @@ SpecLoop::SpecLoop(Runtime& rt, Drafter& drafter)
       round.taps[i] = ptr<const __nv_bfloat16>(rt.buffers(widths.w[i]).taps);
     }
     round.m = static_cast<const std::int32_t*>(width_.p);
-    round.accepted = &scratch.result->accepted;
-    round.next_greedy = &scratch.result->next;
+    round.accepted = tree_mode ? &scratch.tree_result->accepted : &scratch.result->accepted;
+    round.next_greedy = tree_mode ? &scratch.tree_result->next : &scratch.result->next;
     round.next_sampled = &static_cast<VerifyRecord*>(record_.device_ptr())->next;  // sample_from_probs
     drafter.bind_round(round);
   }
@@ -93,6 +104,7 @@ void SpecLoop::prepare_accept(const Sampling& sampling) {
   auto* record = static_cast<VerifyRecord*>(record_.device_ptr());
   // forced replay: the drafts are compared with the forced tokens (the argmax still runs, for the timing)
   const auto* target = forced ? static_cast<const std::int32_t*>(forced_window_.device_ptr()) : scratch.target;
+  const bool tree_mode = drafter_.tree_mode();
   accept_ = GraphExec();
   accept_ = rt_.capture_switch(
       [&](cudaStream_t s, cudaGraphConditionalHandle h) { width_select(width, widths, h, s); },
@@ -100,17 +112,30 @@ void SpecLoop::prepare_accept(const Sampling& sampling) {
         // engine._accept over the m verify rows (anchor + m - 1 drafts)
         const float* logits = static_cast<const float*>(rt_.buffers(m).logits.data);
         const int n = m - 1;
-        if (greedy) {
-          kh::argmax(logits, m, V, V, scratch.target, s);
-          kd::greedy_accept(target, draft_.tokens, n, scratch.result, s);
+        if (tree_mode) {
+          if (greedy) {
+            kh::argmax(logits, m, V, V, scratch.target, s);
+            kd::tree_greedy_accept(target, rt_.tokens(), drafter_.tree_plan(), m, scratch.tree_result, s);
+          } else {
+            kh::sampling_probs(logits, m, V, V, params, scratch.probs, s);
+            kd::tree_sampled_accept(scratch.probs, V, rt_.tokens(), drafter_.tree_plan(), m, scratch.uniforms,
+                                    scratch.ws, scratch.resid, scratch.tree_result, s);
+          }
+          rt_.record_tree_rollback(m, scratch.tree_result, s, true);
+          tree_verify_publish(width, scratch.tree_result, greedy ? &scratch.tree_result->next : nullptr, record, s);
         } else {
-          kh::sampling_probs(logits, m, V, V, params, scratch.probs, s);
-          kd::sampled_accept(scratch.probs, draft_.logits, V, draft_.tokens, n, sampling.temperature, draft_.qstats,
-                             scratch.uniforms, scratch.ws, scratch.resid, scratch.result, s);
+          if (greedy) {
+            kh::argmax(logits, m, V, V, scratch.target, s);
+            kd::greedy_accept(target, draft_.tokens, n, scratch.result, s);
+          } else {
+            kh::sampling_probs(logits, m, V, V, params, scratch.probs, s);
+            kd::sampled_accept(scratch.probs, draft_.logits, V, draft_.tokens, n, sampling.temperature, draft_.qstats,
+                               scratch.uniforms, scratch.ws, scratch.resid, scratch.result, s);
+          }
+          rt_.record_rollback(m, &scratch.result->accepted, s);
+          verify_publish(width, &scratch.result->accepted, greedy ? &scratch.result->next : nullptr, rt_.tokens(),
+                         record, s);
         }
-        rt_.record_rollback(m, &scratch.result->accepted, s);
-        verify_publish(width, &scratch.result->accepted, greedy ? &scratch.result->next : nullptr, rt_.tokens(), record,
-                       s);
       });
   accept_key_ = key;
 }
@@ -171,7 +196,14 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       // tokens_in_state hold drafts past it: keep the verify call's first k rows (anchor + k - 1 drafts).
       const int keep = int(k) - 1;
       if (round_P >= 0 && keep < round_acc) {
-        rt_.rollback(round_P, keep + 1, round_m);
+        if (drafter_.tree_mode()) {
+          const std::int32_t keep32 = keep;
+          CUDA_CHECK(cudaMemcpyAsync(const_cast<std::int32_t*>(&scratch.tree_result->accepted), &keep32, sizeof(keep32),
+                                     cudaMemcpyHostToDevice, stream));
+          rt_.record_tree_rollback(round_m, scratch.tree_result, stream, false);
+        } else {
+          rt_.rollback(round_P, keep + 1, round_m);
+        }
         drafter_.commit(ptr<const __nv_bfloat16>(rt_.buffers(round_m).taps), keep + 1, round_P);
         tokens_in_state.resize(tokens_in_state.size() - std::size_t(round_acc - keep));
       }

@@ -3,6 +3,7 @@
 // and rollback, and the selectors of the device-chosen verify width (conditional graph nodes).
 #pragma once
 
+#include "kernels/common/tree.h"
 #include "model/model_data.h"
 
 #include <cuda_bf16.h>
@@ -39,6 +40,12 @@ struct StatePtrs {
   __nv_bfloat16* k_ring;
   __nv_bfloat16* v_ring;
   std::int64_t* ring_pos;
+  std::uint8_t* k_full = nullptr;
+  std::uint8_t* v_full = nullptr;
+  std::size_t full_off[MAX_FULL_VISITS] = {};
+  std::size_t full_row_bytes[MAX_FULL_VISITS] = {};
+  int num_full = 0;
+  int max_ctx = 0;
   int num_visits = NUM_VISITS;
   int num_sliding = NUM_SLIDING_VISITS;
 };
@@ -89,10 +96,11 @@ void verify_rollback(const StatePtrs& st, const VerifyBackup& bk, const float* c
                      const std::int64_t* pos_dev, int pos_host, const std::int32_t* accepted_dev, int commit_host,
                      int m, cudaStream_t stream);
 
-// Up to 3 verify widths, ascending (Runtime::verify_widths()).
+// Up to TREE_MAX_WIDTHS verify widths, ascending (Runtime::verify_widths()).
 struct Widths {
   int n = 0;
-  int w[3] = {};
+  int w[kernels::TREE_MAX_WIDTHS] = {};
+  float cost[kernels::TREE_MAX_WIDTHS] = {};  // relative verify step cost for expected-throughput selection
 };
 
 // Verify width selection on the device (engine._generate_spec): lead = leading conf[i] > threshold (i < 7),
@@ -100,6 +108,18 @@ struct Widths {
 // condition `handle` = index of m in `widths`. Captured into the graph that owns `handle`.
 void verify_select(const float* conf, const std::int32_t* drafts, float threshold, const Widths& widths,
                    std::int64_t* token, std::int32_t* m_out, cudaGraphConditionalHandle handle, cudaStream_t stream);
+
+// Tree verify width selection: maximizes expected tokens per verify cost:
+// m* = argmax_{w in widths} ((1 + sum_{i=0..w-2} node_joint[i]) / cost[i]).
+void tree_verify_select(const float* node_joint, const std::int32_t* drafts, float threshold, const Widths& widths,
+                        std::int64_t* token, kernels::TreePlan* tree, std::int32_t* m_out,
+                        cudaGraphConditionalHandle handle, cudaStream_t stream);
+
+// Tree path compaction & rollback: updates conv states, compacts accepted path in sliding rings, full KV caches,
+// and drafter taps [m, 4, H], and restores rejected sliding ring slots from `bk`.
+void tree_verify_rollback(const StatePtrs& st, const VerifyBackup& bk, const float* const hist[4],
+                          __nv_bfloat16* taps, const std::int64_t* pos_dev, const kernels::TreeAcceptResult* res,
+                          int m, cudaStream_t stream, bool compact_kv = true);
 
 // The switch condition `handle` = index of *m in `widths`. Captured into the graph that owns `handle`.
 void width_select(const std::int32_t* m, const Widths& widths, cudaGraphConditionalHandle handle,
@@ -110,12 +130,15 @@ struct VerifyRecord {
   std::int32_t m;          // verify width
   std::int32_t accepted;   // accepted drafts
   std::int32_t next;       // the token after them (greedy; sampled decoding writes it separately)
-  std::int32_t drafts[7];  // the drafted tokens (the verify rows 1..7)
+  std::int32_t drafts[7];  // the drafted tokens (the verify rows 1..7) or accepted path tokens in tree mode
 };
 
 // rec->m = *m, rec->accepted = *accepted, rec->next = *next (if next != nullptr), rec->drafts = token[1..7]
 // (rec: mapped host memory).
 void verify_publish(const std::int32_t* m, const std::int32_t* accepted, const std::int32_t* next,
                     const std::int64_t* token, VerifyRecord* rec, cudaStream_t stream);
+
+void tree_verify_publish(const std::int32_t* m, const kernels::TreeAcceptResult* res, const std::int32_t* next,
+                         VerifyRecord* rec, cudaStream_t stream);
 
 }  // namespace ingine::model

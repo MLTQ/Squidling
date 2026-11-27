@@ -189,6 +189,23 @@ curl -X POST http://127.0.0.1:8003/v1/steering \
 
 ---
 
+## Adaptive Best-First Markov Tree Speculation (`--spec-tree`)
+
+Squidling extends Inkling-2-Mini's DSpark Markov drafter with **CUDA-Graph Adaptive Tree Speculation** (`--spec --spec-tree`):
+- **Zero-Extra-Pass Best-First Tree Expansion:** Reuses the 7-depth parallel DFLARE hidden states and top-1024 candidate banks, expanding a rooted 8-node best-first Markov tree in the exact same 7 RNN steps (using zero-atomic warp-shuffle `block_argmax`).
+- **Register-Resident Tree Convolutions & Tree Causal Attention:** Passes a 52-byte device `TreePlan` (`parent`, `depth`, `conv_src`, `anc_mask`) into all 4 kernel families (`attn_decode`, `proj_conv`, `moe_down`, and multi-GPU `Sidecar`), with single-kernel in-place path compaction across conv states, sliding rings, LoopDelta-TQ full KV caches, sidecar tiles, and drafter taps.
+- **Exact Lossless Verification (`T=0` & `T>0`):** Greedy tree prefix walk + interval-partitioning without-replacement multi-child rejection sampling (provably exact target distribution with optimal $\sum p(x_j)$ acceptance).
+- **MoE Expected-Throughput Width Selection (`{2, 3, 4, 6, 8}`):** Picks the optimal subtree width maximizing $(1 + \alpha \sum \text{joint}_k) / T_{\text{MoE}}(w)$ on device.
+
+| Workload (RTX 4090, Evolved Overlay, `--kv-loopdelta`) | Linear `--spec` (best `thr=0.75`) | **Tree `--spec --spec-tree`** | Gain |
+| --- | ---: | ---: | ---: |
+| **3-Pass Code (`T=0`)** | `298.6 tok/s` (`3.71` tok/v) | **`316.0–329.1 tok/s`** (`4.05–4.11` tok/v) | **+5.8% to +10.2%** |
+| **3-Pass Code (`T=0.7`)** | `226.2 tok/s` (`2.45` tok/v) | **`250.3 tok/s`** (`2.64` tok/v, peak `284.2`) | **+10.7%** |
+| **4-Pass Code (`T=0`)** | `195.9 tok/s` (`2.44` tok/v) | **`246.4–256.9 tok/s`** (`3.85` tok/v) | **+25.8% to +31.1%** |
+| **3-Pass Chat (`T=0`)** | `222.6 tok/s` (`2.33` tok/v) | **`221.4 tok/s`** (`2.41` tok/v) | Parity (`+3.4%` tok/v) |
+
+---
+
 ## Quick Start
 
 ### Requirements

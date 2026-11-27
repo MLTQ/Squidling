@@ -467,4 +467,234 @@ void markov_finish(const std::int32_t* cand_idx, const float* cand_logits, const
              draft_logits, V, tokens, conf, qstats, p);
 }
 
+namespace {
+
+// Tree Markov RNN step s in 0..GAMMA-1: expands node s into post-state state[s+1] and latent[256].
+__global__ void __launch_bounds__(256) markov_tree_step_kernel(int s, const __nv_bfloat16* __restrict__ rnn_w,
+                                                               const __nv_bfloat16* __restrict__ rnn_b,
+                                                               const __nv_bfloat16* __restrict__ w1, const float* part,
+                                                               const DraftParams* p, const TreeBuildState* tb,
+                                                               __nv_bfloat16* state, __nv_bfloat16* latent) {
+  pdl_trigger();
+  const int j = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+  uint4 wa[3], wb[3];
+#pragma unroll
+  for (int g = 0; g < 3; ++g) {
+    const __nv_bfloat16* wr = rnn_w + size_t(g * RANK + j) * RNN_IN;
+    wa[g] = ld_weight(wr + 8 * lane);
+    wb[g] = ld_weight(wr + RANK + 8 * lane);
+  }
+  pdl_wait();
+  const int prev = (s == 0) ? p->anchor : tb->node_tok[s];
+  const int in_st = (s == 0) ? 0 : (int(tb->node_parent[s]) + 1);
+  const int d = (s == 0) ? 0 : int(tb->node_depth[s]);
+  float z0[8], z1[8];
+  unpack8(*reinterpret_cast<const uint4*>(state + size_t(in_st) * RANK + 8 * lane), z0);
+  unpack8(*reinterpret_cast<const uint4*>(w1 + size_t(prev) * RANK + 8 * lane), z1);
+  float raw[3];
+#pragma unroll
+  for (int g = 0; g < 3; ++g) {
+    const int row = g * RANK + j;
+    float w0[8], wv1[8];
+    unpack8(wa[g], w0);
+    unpack8(wb[g], wv1);
+    float acc = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc = fmaf(w0[e], z0[e], fmaf(wv1[e], z1[e], acc));
+    acc = warp_sum(acc);
+    raw[g] = bf_round(__fadd_rn(bf_round(acc + part[d * RNN_OUT + row]), bf(rnn_b[row])));
+  }
+  if (lane == 0) {
+    const float gate = bf_round(__fdiv_rn(1.f, __fadd_rn(1.f, expf(-raw[0]))));
+    const float cell = bf_round(tanhf(raw[1]));
+    const float st = bf(state[size_t(in_st) * RANK + j]);
+    const float gs = bf_round(__fmul_rn(gate, st));
+    const float om = bf_round(__fsub_rn(1.f, gate));
+    const float oc = bf_round(__fmul_rn(om, cell));
+    state[size_t(s + 1) * RANK + j] = __float2bfloat16_rn(__fadd_rn(gs, oc));
+    latent[j] = __float2bfloat16_rn(tanhf(raw[2]));
+  }
+}
+
+// Warp per candidate (1024 candidates at depth d = (s==0 ? 0 : tb->node_depth[s])) -> cand_logits_row[1024].
+__global__ void __launch_bounds__(256) markov_tree_logits_kernel(int s, const __nv_bfloat16* __restrict__ fold_w,
+                                                                 const __nv_bfloat16* __restrict__ fold_b,
+                                                                 const float* cand_val, const std::int32_t* cand_idx,
+                                                                 const __nv_bfloat16* latent, const TreeBuildState* tb,
+                                                                 float* cand_logits_row) {
+  pdl_trigger();
+  pdl_wait();
+  const int k = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+  const int d = (s == 0) ? 0 : int(tb->node_depth[s]);
+  const int at = d * CANDIDATES + k;
+  const int c = cand_idx[at];
+  float w[8], l[8];
+  unpack8(*reinterpret_cast<const uint4*>(fold_w + size_t(c) * RANK + 8 * lane), w);
+  unpack8(*reinterpret_cast<const uint4*>(latent + 8 * lane), l);
+  float acc = 0.f;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) acc = fmaf(w[e], l[e], acc);
+  acc = warp_sum(acc);
+  if (lane == 0) {
+    const float bias = bf_round(__fadd_rn(bf(fold_b[c]), bf_round(acc)));
+    const float t = bf_round(__fadd_rn(cand_val[at], bias));
+    cand_logits_row[k] = bf_round(__fmul_rn(30.f, tanhf(__fdiv_rn(t, 30.f))));
+  }
+}
+
+// Single CTA (1024 threads): softmax over cand_logits_row[1024], extract Top-4 children, push to tb->frontier,
+// and pop the max-joint_prob unused candidate into node[s + 1].
+__global__ void __launch_bounds__(CANDIDATES) markov_tree_pick_kernel(int s, const std::int32_t* cand_idx,
+                                                                      const float* cand_logits_row,
+                                                                      const DraftParams* p, TreeBuildState* tb) {
+  __shared__ float scratch[33];
+  __shared__ unsigned long long warp_best[32];
+  __shared__ std::int32_t sh_top_tok[4];
+  __shared__ float sh_top_prob[4];
+  pdl_trigger();
+  pdl_wait();
+  const int t = threadIdx.x;
+  const int lane = t & 31, warp = t >> 5;
+  if (s == 0 && t == 0) {
+    tb->node_tok[0] = p->anchor;
+    tb->node_parent[0] = -1;
+    tb->node_depth[0] = 0;
+    tb->node_prob[0] = 1.f;
+    tb->node_joint[0] = 1.f;
+    tb->frontier_n = 0;
+  }
+  __syncthreads();
+
+  const int d = (s == 0) ? 0 : int(tb->node_depth[s]);
+  const float T = p->temperature;
+  const float inv_T = (T > 1e-4f) ? (1.f / T) : 1.f;
+  const float x = cand_logits_row[t] * inv_T;
+  const float mx = block_max(x, scratch);
+  const float ex = expf(x - mx);
+  const float sm = block_sum(ex, scratch);
+  const float prob = ex / fmaxf(sm, 1e-30f);
+
+  bool taken = false;
+  for (int r = 0; r < 4; ++r) {
+    unsigned long long v = taken ? 0ull : pack_argmax(prob, uint32_t(t));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const unsigned long long u = __shfl_xor_sync(0xffffffffu, v, o);
+      if (u > v) v = u;
+    }
+    if (lane == 0) warp_best[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+      unsigned long long b = warp_best[lane];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const unsigned long long u = __shfl_xor_sync(0xffffffffu, b, o);
+        if (u > b) b = u;
+      }
+      if (lane == 0) warp_best[0] = b;
+    }
+    __syncthreads();
+    const int best_t = int(unpack_argmax_index(warp_best[0]));
+    if (t == best_t) {
+      taken = true;
+      sh_top_tok[r] = cand_idx[d * CANDIDATES + t];
+      sh_top_prob[r] = prob;
+    }
+    __syncthreads();
+  }
+
+  if (t == 0) {
+    const float p_joint = tb->node_joint[s];
+    const int child_depth = d + 1;
+    int fn = tb->frontier_n;
+    // Push top-4 children of node s (skipping near-zero tail if frontier already populated)
+    for (int r = 0; r < 4 && fn < 32; ++r) {
+      const float cp = sh_top_prob[r];
+      if (r > 0 && cp < 1e-3f) continue;
+      tb->frontier[fn++] = TreeCandEntry{sh_top_tok[r], std::int8_t(s), std::int8_t(child_depth), 0u, 0u, cp,
+                                         p_joint * cp};
+    }
+    tb->frontier_n = fn;
+    // Pop unused entry with maximum joint probability
+    int best_i = -1;
+    float best_j = -1.f;
+    for (int i = 0; i < fn; ++i) {
+      if (!tb->frontier[i].used && tb->frontier[i].joint > best_j) {
+        best_j = tb->frontier[i].joint;
+        best_i = i;
+      }
+    }
+    if (best_i < 0) best_i = 0;
+    tb->frontier[best_i].used = 1u;
+    const TreeCandEntry& c = tb->frontier[best_i];
+    tb->node_tok[s + 1] = c.tok;
+    tb->node_parent[s + 1] = c.parent;
+    tb->node_depth[s + 1] = c.depth;
+    tb->node_prob[s + 1] = c.prob;
+    tb->node_joint[s + 1] = c.joint;
+  }
+}
+
+__global__ void markov_tree_finalize_kernel(const TreeBuildState* tb, DraftParams* p, TreePlan* tree,
+                                            std::int32_t* tokens, float* conf) {
+  pdl_trigger();
+  pdl_wait();
+  if (threadIdx.x != 0) return;
+  for (int r = 0; r < TREE_MAX_M; ++r) {
+    tree->parent[r] = tb->node_parent[r];
+    tree->depth[r] = tb->node_depth[r];
+  }
+  for (int r = 0; r < TREE_MAX_M; ++r) {
+    std::uint8_t mask = 0u;
+    for (int cur = r; cur >= 0; cur = int(tree->parent[cur])) {
+      mask |= std::uint8_t(1u << cur);
+    }
+    tree->anc_mask[r] = mask;
+
+    int cur = int(tree->parent[r]);
+    int back = 0;
+    for (int k = 2; k >= 0; --k) {
+      if (cur >= 0) {
+        tree->conv_src[r][k] = std::int8_t(3 + cur);
+        cur = int(tree->parent[cur]);
+      } else {
+        tree->conv_src[r][k] = std::int8_t(2 - back);
+        ++back;
+      }
+    }
+  }
+  for (int i = 0; i < GAMMA; ++i) {
+    tokens[i] = tb->node_tok[i + 1];
+    conf[i] = tb->node_joint[i + 1];
+  }
+  p->draws += 1;
+  p->round_start = p->P;
+}
+
+}  // namespace
+
+void markov_tree_step(int s, const __nv_bfloat16* rnn_w, const __nv_bfloat16* rnn_b, const __nv_bfloat16* w1,
+                      const float* part, const DraftParams* p, const TreeBuildState* tb, __nv_bfloat16* state,
+                      __nv_bfloat16* latent, cudaStream_t stream) {
+  if (s < 0 || s >= GAMMA) throw std::invalid_argument("markov_tree_step: s out of range");
+  launch_pdl(markov_tree_step_kernel, dim3(RANK * 32 / 256), dim3(256), stream, s, rnn_w, rnn_b, w1, part, p, tb, state,
+             latent);
+}
+
+void markov_tree_logits_and_pick(int s, const __nv_bfloat16* fold_w, const __nv_bfloat16* fold_b,
+                                 const float* cand_val, const std::int32_t* cand_idx, const __nv_bfloat16* latent,
+                                 const DraftParams* p, TreeBuildState* tb, float* cand_logits_row,
+                                 cudaStream_t stream) {
+  if (s < 0 || s >= GAMMA) throw std::invalid_argument("markov_tree_logits_and_pick: s out of range");
+  launch_pdl(markov_tree_logits_kernel, dim3(CANDIDATES * 32 / 256), dim3(256), stream, s, fold_w, fold_b, cand_val,
+             cand_idx, latent, static_cast<const TreeBuildState*>(tb), cand_logits_row);
+  launch_pdl(markov_tree_pick_kernel, dim3(1), dim3(CANDIDATES), stream, s, cand_idx,
+             static_cast<const float*>(cand_logits_row), p, tb);
+}
+
+void markov_tree_finalize(const TreeBuildState* tb, DraftParams* p, TreePlan* tree, std::int32_t* tokens,
+                          float* conf, cudaStream_t stream) {
+  launch_pdl(markov_tree_finalize_kernel, dim3(1), dim3(32), stream, tb, p, tree, tokens, conf);
+}
+
 }  // namespace ingine::kernels::draft

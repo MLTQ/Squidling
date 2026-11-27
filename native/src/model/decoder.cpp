@@ -67,8 +67,10 @@ const std::int64_t* Decoder::block_table(const std::vector<const float*>& blocks
   return static_cast<const std::int64_t*>(it->second.p);
 }
 
-void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream) {
+void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream,
+                     const kernels::TreePlan* tree) {
   const int m = b.m;
+  const kernels::TreePlan* active_tree = (m > 1) ? tree : nullptr;
   const int H = HIDDEN;
   const bool pdl = pdl_;
   const Weights& w = w_;
@@ -185,6 +187,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       sa.conv_v_state = st.conv_v_at(v);
       sa.pos = pos;
       sa.out = bf16m(b.attn_out);
+      sa.tree = active_tree;
       st.sidecar->decode(sa, stream);
     } else {
       attn::DecodeArgs a;
@@ -199,6 +202,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       a.workspace = attn_ws_.p;
       a.workspace_size = attn_ws_.bytes;
       a.out = bf16m(b.attn_out);
+      a.tree = active_tree;
       if (layer.full) {
         const int fi = plan.full_index[v];
         const int anc = st.kv_loopdelta ? plan.full_anchor[fi] : -1;
@@ -234,7 +238,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       attn::attn_decode(a, stream);
     }
     dense::proj_conv(bf16m(b.attn_out), m, matrix(layer.wo), f32p(layer.attn_conv), st.conv_attn_at(v), f32m(b.y),
-                     history ? f32m(b.hist_attn) + std::size_t(v) * m * H : nullptr, pdl, stream);
+                     history ? f32m(b.hist_attn) + std::size_t(v) * m * H : nullptr, pdl, stream, active_tree);
     // ---- MLP read: this visit's attention write, ablated, on top of hid (or a fresh block)
     std::vector<const float*> mlp_blocks = blocks;
     if (boundary) mlp_blocks.push_back(hid);
@@ -265,7 +269,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     // with PDL, moe_down prefetches weights before waiting: valid because moe_up always precedes it
     moe::moe_down(bf16m(b.act), m, static_cast<const int*>(b.idx.data), f32p(b.wts), ex.w2.data, ex.w2_scale.data,
                   f32p(ex.w2_factor), fmt, f32p(layer.mlp_conv), st.conv_mlp_at(v), f32m(b.y2),
-                  history ? f32m(b.hist_mlp) + std::size_t(v) * m * H : nullptr, pdl, stream);
+                  history ? f32m(b.hist_mlp) + std::size_t(v) * m * H : nullptr, pdl, stream, active_tree);
     if (st.steer_flag.data) {
       apply_steering(f32m(b.y2), m, H, f32p(st.steer_bias) + std::size_t(v) * H,
                      f32p(st.steer_gain) + std::size_t(v) * H, static_cast<const std::int32_t*>(st.steer_flag.data),

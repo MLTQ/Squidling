@@ -16,6 +16,7 @@ namespace {
 
 constexpr int kMaxWidth = 8;
 constexpr std::array<int, 3> kVerifyWidths = {2, 4, 8};
+constexpr std::array<int, 5> kTreeVerifyWidths = {2, 3, 4, 6, 8};
 
 DeviceBuffer device_copy(const Tensor& t, cudaStream_t stream) {
   DeviceBuffer b(t.bytes());
@@ -124,10 +125,18 @@ void Runtime::init() {
   buffers_.emplace(1, make_buffers(1, options.loop_passes));
   history_[1] = false;
   if (options.spec) {
-    for (int w : kVerifyWidths) {
-      buffers_.emplace(w, make_buffers(w, options.loop_passes));
-      history_[w] = true;
-      verify_widths_.push_back(w);
+    if (options.spec_tree) {
+      for (int w : kTreeVerifyWidths) {
+        buffers_.emplace(w, make_buffers(w, options.loop_passes));
+        history_[w] = true;
+        verify_widths_.push_back(w);
+      }
+    } else {
+      for (int w : kVerifyWidths) {
+        buffers_.emplace(w, make_buffers(w, options.loop_passes));
+        history_[w] = true;
+        verify_widths_.push_back(w);
+      }
     }
     backup_storage_ = DeviceBuffer(backup_bytes(nv, ns));
     Carve c{static_cast<char*>(backup_storage_.p)};
@@ -189,6 +198,14 @@ StatePtrs Runtime::state_ptrs() const {
   p.k_ring = ptr<__nv_bfloat16>(state_.k_ring);
   p.v_ring = ptr<__nv_bfloat16>(state_.v_ring);
   p.ring_pos = ptr<std::int64_t>(state_.ring_pos);
+  p.k_full = state_.k_full.data ? static_cast<std::uint8_t*>(state_.k_full.data) : nullptr;
+  p.v_full = state_.v_full.data ? static_cast<std::uint8_t*>(state_.v_full.data) : nullptr;
+  p.num_full = state_.plan.num_full_visits;
+  p.max_ctx = state_.max_ctx;
+  for (int fi = 0; fi < p.num_full; ++fi) {
+    p.full_off[fi] = state_.full_off[fi];
+    p.full_row_bytes[fi] = state_.full_row_bytes[fi];
+  }
   p.num_visits = state_.plan.num_visits;
   p.num_sliding = state_.plan.num_sliding_visits;
   return p;
@@ -359,9 +376,9 @@ void Runtime::rollback(int P, int commit, int m) {
   verify_rollback(state_ptrs(), backup_, hist, nullptr, P, nullptr, commit, m, stream_);
 }
 
-void Runtime::record_step(int m, cudaStream_t stream) {
+void Runtime::record_step(int m, cudaStream_t stream, const kernels::TreePlan* tree) {
   if (!graphs_.count(m)) throw std::invalid_argument("record_step: no decode graph for width " + std::to_string(m));
-  decoder_->decode(buffers(m), pos(), history_.at(m), stream);
+  decoder_->decode(buffers(m), pos(), history_.at(m), stream, tree);
 }
 
 void Runtime::record_save_verify(int m, cudaStream_t stream) {
@@ -374,6 +391,15 @@ void Runtime::record_rollback(int m, const std::int32_t* accepted, cudaStream_t 
   const Buffers& b = buffers(m);
   const float* hist[4] = {ptr<float>(b.hist_k), ptr<float>(b.hist_v), ptr<float>(b.hist_attn), ptr<float>(b.hist_mlp)};
   verify_rollback(state_ptrs(), backup_, hist, pos(), 0, accepted, 0, m, stream);
+}
+
+void Runtime::record_tree_rollback(int m, const kernels::TreeAcceptResult* res, cudaStream_t stream, bool compact_kv) {
+  if (!history_.count(m) || !history_.at(m))
+    throw std::invalid_argument("record_tree_rollback: width without history");
+  const Buffers& b = buffers(m);
+  const float* hist[4] = {ptr<float>(b.hist_k), ptr<float>(b.hist_v), ptr<float>(b.hist_attn), ptr<float>(b.hist_mlp)};
+  tree_verify_rollback(state_ptrs(), backup_, hist, ptr<__nv_bfloat16>(b.taps), pos(), res, m, stream, compact_kv);
+  if (compact_kv && state_.sidecar) state_.sidecar->compact_tree(pos(), res, stream);
 }
 
 GraphExec Runtime::capture_switch(const std::function<void(cudaStream_t, cudaGraphConditionalHandle)>& head,

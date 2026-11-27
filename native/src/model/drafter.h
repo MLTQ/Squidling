@@ -52,7 +52,7 @@ class Drafter {
   // base logits use w.unembed as stored: FP8 rows with dense_fp8). `w` must outlive the drafter.
   // shortlist_rows: ranked rows of the shortlist head (tests use fewer to leave tokens of a small vocabulary out).
   Drafter(const std::filesystem::path& model_dir, const Weights& w, int max_ctx, cudaStream_t stream,
-          int shortlist_rows = SHORTLIST_ROWS);
+          int shortlist_rows = SHORTLIST_ROWS, bool tree_mode = false);
   ~Drafter();
   Drafter(const Drafter&) = delete;
   Drafter& operator=(const Drafter&) = delete;
@@ -130,9 +130,12 @@ class Drafter {
     float* resid;                            // fp32 [V]
     float* uniforms;                         // fp32 [7]
     float* ws;                               // fp32 [sampled_accept_workspace_floats(V)]
-    kernels::draft::AcceptResult* result;    // device
+    kernels::draft::AcceptResult* result;    // device (linear)
+    kernels::TreeAcceptResult* tree_result;  // device (tree)
   };
   const AcceptScratch& accept_scratch() const { return accept_; }
+  kernels::TreePlan* tree_plan() const { return tree_plan_; }
+  bool tree_mode() const { return tree_mode_; }
   cudaStream_t stream() const { return stream_; }
 
  private:
@@ -204,6 +207,9 @@ class Drafter {
   float* commit_kv_ = nullptr;
 
   AcceptScratch accept_{};
+  bool tree_mode_ = false;
+  kernels::draft::TreeBuildState* tree_build_ = nullptr;
+  kernels::TreePlan* tree_plan_ = nullptr;
 
   std::map<int, cudaGraphExec_t> draft_graphs_;    // bucket -> graph, ascending
   cudaGraphExec_t commit_graph_ = nullptr;         // the small commit (1..8 rows, from params_)

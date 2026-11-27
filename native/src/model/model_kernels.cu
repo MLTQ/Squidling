@@ -410,7 +410,8 @@ void verify_rollback(const StatePtrs& st, const VerifyBackup& bk, const float* c
 
 void verify_select(const float* conf, const std::int32_t* drafts, float threshold, const Widths& widths,
                    std::int64_t* token, std::int32_t* m_out, cudaGraphConditionalHandle handle, cudaStream_t stream) {
-  if (widths.n < 1 || widths.n > 3) throw std::invalid_argument("verify_select: 1 to 3 widths");
+  if (widths.n < 1 || widths.n > kernels::TREE_MAX_WIDTHS)
+    throw std::invalid_argument("verify_select: invalid width count");
   verify_select_kernel<<<1, 32, 0, stream>>>(conf, drafts, threshold, widths, reinterpret_cast<long long*>(token),
                                              m_out, handle);
   CUDA_CHECK(cudaGetLastError());
@@ -464,6 +465,200 @@ void apply_steering(float* y, int rows, int cols, const float* bias, const float
 void accum_rows_sum(const float* y, int start_row, int count, int cols, float* out_sum, cudaStream_t stream) {
   if (count <= 0 || cols <= 0) return;
   accum_rows_sum_kernel<<<blocks_for(cols), kThreads, 0, stream>>>(y, start_row, count, cols, out_sum);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+__global__ void tree_verify_select_kernel(const float* __restrict__ node_joint, const std::int32_t* __restrict__ drafts,
+                                          float threshold, Widths widths, long long* __restrict__ token,
+                                          kernels::TreePlan* __restrict__ tree, int* __restrict__ m_out,
+                                          cudaGraphConditionalHandle handle) {
+  const int i = threadIdx.x;
+  if (i < 7) token[1 + i] = drafts[i];
+  if (i == 0) {
+    int best_idx = widths.n - 1;
+    if (threshold > 0.f) {
+      // Linear-calibrated expected accepted tokens per MoE verify cost:
+      // E_cal[w] = 1 + alpha * sum_{k=0..w-2} node_joint[k], where alpha = threshold accounts for
+      // drafter calibration without exponentially crushing deeper branches.
+      const float alpha = threshold;
+      float best_score = -1.f;
+      best_idx = 0;
+      for (int idx = 0; idx < widths.n; ++idx) {
+        const int w = widths.w[idx];
+        float exp_tok = 1.f;
+        for (int k = 0; k < w - 1 && k < 7; ++k) {
+          exp_tok += alpha * fmaxf(0.f, fminf(1.f, node_joint[k]));
+        }
+        const float c = widths.cost[idx] > 0.f ? widths.cost[idx] : float(w);
+        const float sc = exp_tok / c;
+        if (sc > best_score) {
+          best_score = sc;
+          best_idx = idx;
+        }
+      }
+    }
+    const int m = widths.w[best_idx];
+    *m_out = m;
+    if (tree) tree->m = m;
+    cudaGraphSetConditional(handle, unsigned(best_idx));
+  }
+}
+
+__global__ void tree_verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist, __nv_bfloat16* __restrict__ taps,
+                                            const long long* __restrict__ pos_dev,
+                                            const kernels::TreeAcceptResult* __restrict__ res, int m,
+                                            int full_max_vec16, bool compact_kv) {
+  const int acc = res->accepted;  // 0..m-1
+  const int commit = acc + 1;     // 1..m
+  const int P = int(*pos_dev);
+  const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+  const long long conv_vecs = static_cast<long long>(st.num_visits) * kRowVec;
+  const long long ns = st.num_sliding;
+
+  // 1. Update conv states (3 rows per visit) along accepted path [bk[0..2], hist[path[0..acc]]]
+  if (i < 3 * conv_vecs) {
+    const int j = int(i / conv_vecs);
+    const int src = commit + j;
+    const ConvAt a = conv_at(int(i % conv_vecs));
+    float4 x;
+    if (src < 3) {
+      x = *conv_row(bk.conv, a, src);
+    } else {
+      const int node = res->path[src - 3];
+      x = reinterpret_cast<const float4*>(hist.p[a.t])[(std::size_t(a.v) * m + node) * a.cols + a.c];
+    }
+    *conv_row(st.conv, a, j) = x;
+    return;
+  }
+
+  // 2. Sliding KV rings: 1 thread per (ring, kv, uint4_col) compacts d=1..acc sequentially, then restores commit..m-1.
+  long long rem = i - 3 * conv_vecs;
+  const long long ring_items = ns * 2 * kRingVec;
+  if (rem < ring_items) {
+    const int r = int(rem / (2 * kRingVec));
+    const int k = int(rem % (2 * kRingVec));
+    const bool is_v = (k >= kRingVec);
+    const int col = is_v ? (k - kRingVec) : k;
+    __nv_bfloat16* ring = is_v ? st.v_ring : st.k_ring;
+    const uint4* bk_base = reinterpret_cast<const uint4*>(is_v ? bk.v : bk.k);
+    if (compact_kv) {
+      for (int d = 1; d <= acc; ++d) {
+        const int src_m = res->path[d];
+        if (src_m != d) {
+          ring_row(ring, r, (P + d) % WINDOW)[col] = ring_row(ring, r, (P + src_m) % WINDOW)[col];
+        }
+      }
+    }
+    for (int row = commit; row < m; ++row) {
+      ring_row(ring, r, (P + row) % WINDOW)[col] = bk_base[(std::size_t(r) * kMaxRows + row) * kRingVec + col];
+    }
+    return;
+  }
+
+  // 3. Sliding ring_pos: 1 thread per ring sets accepted positions and restores rejected positions.
+  rem -= ring_items;
+  if (rem < ns) {
+    const int r = int(rem);
+    for (int d = 0; d <= acc; ++d) {
+      st.ring_pos[std::size_t(r) * WINDOW + (P + d) % WINDOW] = P + d;
+    }
+    for (int row = commit; row < m; ++row) {
+      st.ring_pos[std::size_t(r) * WINDOW + (P + row) % WINDOW] = bk.pos[r * kMaxRows + row];
+    }
+    return;
+  }
+
+  // 4. Full KV caches (BF16/FP8/TQ4/LD2): 1 thread per (fi, kv, 16-byte chunk) compacts d=1..acc sequentially.
+  rem -= ns;
+  const long long full_items = (st.k_full && full_max_vec16 > 0)
+                                   ? static_cast<long long>(st.num_full) * 2 * full_max_vec16
+                                   : 0;
+  if (rem < full_items) {
+    const int fi = int(rem / (2 * full_max_vec16));
+    const int k = int(rem % (2 * full_max_vec16));
+    const bool is_v = (k >= full_max_vec16);
+    const int c16 = is_v ? (k - full_max_vec16) : k;
+    const std::size_t rb = st.full_row_bytes[fi];
+    if (std::size_t(c16) * 16 < rb) {
+      std::uint8_t* base = (is_v ? st.v_full : st.k_full) + st.full_off[fi];
+      const std::size_t row_v16 = rb / 16;
+      uint4* rows_v = reinterpret_cast<uint4*>(base);
+      for (int d = 1; d <= acc; ++d) {
+        const int src_m = res->path[d];
+        if (src_m != d) {
+          rows_v[std::size_t(P + d) * row_v16 + c16] = rows_v[std::size_t(P + src_m) * row_v16 + c16];
+        }
+      }
+    }
+    return;
+  }
+
+  // 5. Drafter taps [m, 4, H] bf16: 1 thread per uint4 chunk across [4 * H] compacts d=1..acc sequentially.
+  rem -= full_items;
+  constexpr long long kTapsVec16 = (NUM_TAPS * HIDDEN * 2) / 16;
+  if (taps && rem < kTapsVec16) {
+    uint4* tv = reinterpret_cast<uint4*>(taps);
+    for (int d = 1; d <= acc; ++d) {
+      const int src_m = res->path[d];
+      if (src_m != d) {
+        tv[std::size_t(d) * kTapsVec16 + rem] = tv[std::size_t(src_m) * kTapsVec16 + rem];
+      }
+    }
+  }
+}
+
+__global__ void tree_verify_publish_kernel(const int* __restrict__ m, const kernels::TreeAcceptResult* __restrict__ res,
+                                           const int* __restrict__ next, volatile VerifyRecord* rec) {
+  const int i = threadIdx.x;
+  if (i < 7) rec->drafts[i] = res->tokens[i];
+  if (i == 0) {
+    rec->m = *m;
+    rec->accepted = res->accepted;
+    if (next) rec->next = *next;
+  }
+}
+
+}  // namespace
+
+void tree_verify_select(const float* node_joint, const std::int32_t* drafts, float threshold, const Widths& widths,
+                        std::int64_t* token, kernels::TreePlan* tree, std::int32_t* m_out,
+                        cudaGraphConditionalHandle handle, cudaStream_t stream) {
+  if (widths.n < 1 || widths.n > kernels::TREE_MAX_WIDTHS)
+    throw std::invalid_argument("tree_verify_select: invalid width count");
+  tree_verify_select_kernel<<<1, 32, 0, stream>>>(node_joint, drafts, threshold, widths,
+                                                  reinterpret_cast<long long*>(token), tree, m_out, handle);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void tree_verify_rollback(const StatePtrs& st, const VerifyBackup& bk, const float* const hist[4],
+                          __nv_bfloat16* taps, const std::int64_t* pos_dev, const kernels::TreeAcceptResult* res,
+                          int m, cudaStream_t stream, bool compact_kv) {
+  if (m < 2 || m > kMaxRows) throw std::invalid_argument("tree_verify_rollback: width out of range");
+  int full_max_vec16 = 0;
+  if (compact_kv && st.k_full) {
+    for (int fi = 0; fi < st.num_full; ++fi) {
+      full_max_vec16 = std::max(full_max_vec16, int(st.full_row_bytes[fi] / 16));
+    }
+  }
+  const long long conv_vecs = static_cast<long long>(st.num_visits) * kRowVec;
+  const long long full_items =
+      (compact_kv && st.k_full && full_max_vec16 > 0) ? static_cast<long long>(st.num_full) * 2 * full_max_vec16 : 0;
+  constexpr long long kTapsVec16 = (NUM_TAPS * HIDDEN * 2) / 16;
+  __nv_bfloat16* active_taps = compact_kv ? taps : nullptr;
+  const long long items = 3LL * conv_vecs + static_cast<long long>(st.num_sliding) * (2 * kRingVec + 1) + full_items +
+                          (active_taps ? kTapsVec16 : 0);
+  const Hist h{{hist[0], hist[1], hist[2], hist[3]}};
+  tree_verify_rollback_kernel<<<blocks_for(items), kThreads, 0, stream>>>(
+      checked(st), bk, h, active_taps, reinterpret_cast<const long long*>(pos_dev), res, m, full_max_vec16,
+      compact_kv);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void tree_verify_publish(const std::int32_t* m, const kernels::TreeAcceptResult* res, const std::int32_t* next,
+                         VerifyRecord* rec, cudaStream_t stream) {
+  tree_verify_publish_kernel<<<1, 32, 0, stream>>>(m, res, next, rec);
   CUDA_CHECK(cudaGetLastError());
 }
 

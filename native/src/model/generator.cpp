@@ -271,7 +271,8 @@ class EngineGenerator final : public Generator {
     CUDA_CHECK(cudaGetDevice(&device_));
     if (options.spec) {
       const int dctx = std::min(options.max_ctx, std::max(16, options.draft_ctx));
-      drafter_ = std::make_unique<Drafter>(options.model_dir, rt_.weights(), dctx, rt_.stream());
+      drafter_ = std::make_unique<Drafter>(options.model_dir, rt_.weights(), dctx, rt_.stream(),
+                                           Drafter::SHORTLIST_ROWS, options.spec_tree);
       drafter_->capture();
       taps_ = DeviceBuffer(std::size_t(options.prefill_chunk) * NUM_TAPS * HIDDEN * 2);
       spec_ = std::make_unique<SpecLoop>(rt_, *drafter_);

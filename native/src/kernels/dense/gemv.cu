@@ -117,6 +117,7 @@ struct ConvEpi {
   float* state;            // [3, H], oldest first
   float* out;              // [M, H]
   float* hist;             // [M, H] BF16-rounded conv inputs y, or null
+  const kernels::TreePlan* tree;  // optional tree conv predecessor map (null = linear)
   __device__ int input_of(int) const { return 0; }
   __device__ const __nv_bfloat16* x_of(int) const { return x; }
   __device__ void load_ext(int c, const float (&acc)[M], float (&ext)[M + 3]) const {
@@ -127,7 +128,23 @@ struct ConvEpi {
   }
   __device__ void token(int c, int m, const float (&ext)[M + 3]) const {
     const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
-    const float s = cw.x * ext[m] + cw.y * ext[m + 1] + cw.z * ext[m + 2] + cw.w * ext[m + 3];
+    float e0, e1, e2;
+    if constexpr (M > 1) {
+      if (tree) {
+        e0 = kernels::pick_reg(ext, int(tree->conv_src[m][0]));
+        e1 = kernels::pick_reg(ext, int(tree->conv_src[m][1]));
+        e2 = kernels::pick_reg(ext, int(tree->conv_src[m][2]));
+      } else {
+        e0 = ext[m];
+        e1 = ext[m + 1];
+        e2 = ext[m + 2];
+      }
+    } else {
+      e0 = ext[0];
+      e1 = ext[1];
+      e2 = ext[2];
+    }
+    const float s = cw.x * e0 + cw.y * e1 + cw.z * e2 + cw.w * ext[m + 3];
     out[size_t(m) * H + c] = (s + ext[m + 3]) * (1.f / sqrtf(5.f));
     if (hist) hist[size_t(m) * H + c] = ext[m + 3];
   }
@@ -456,14 +473,14 @@ void proj(const __nv_bfloat16* xin, int M, Matrix w, const int* segments, int ns
 }
 
 void proj_conv(const __nv_bfloat16* x, int M, Matrix w, const float* conv_w, float* conv_state, float* out,
-               float* conv_hist, bool pdl, cudaStream_t stream) {
+               float* conv_hist, bool pdl, cudaStream_t stream, const kernels::TreePlan* tree) {
   require(x && conv_w && conv_state && out, "proj_conv: null argument");
   require(w.rows == H, "proj_conv: w must have 2304 rows");
   // M = 1: 2304 rows = 1152-2304 warps; 32-thread blocks spread them evenly over the SMs (measured: equal
   // or better than 64-256)
   launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, ConvEpi>(w, M, pdl, stream, [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
-    return ConvEpi<MM>{x, conv_w, conv_state, out, conv_hist};
+    return ConvEpi<MM>{x, conv_w, conv_state, out, conv_hist, tree};
   });
 }
 

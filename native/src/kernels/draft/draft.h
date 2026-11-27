@@ -10,6 +10,8 @@
 // are ordinary launches.
 #pragma once
 
+#include "kernels/common/tree.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -57,8 +59,8 @@ void set_commit(DraftParams* p, const __nv_bfloat16* feats, int n, int start, cu
 // bf16 [m, 4, H]) are committed at start, and the next draft is at P = start + n from the anchor
 // *next_greedy (p->temperature <= 0) or *next_sampled. The temperature stays. See round_begin.
 struct RoundInputs {
-  const __nv_bfloat16* taps[3] = {};
-  int widths[3] = {};
+  const __nv_bfloat16* taps[TREE_MAX_WIDTHS] = {};
+  int widths[TREE_MAX_WIDTHS] = {};
   int nwidths = 0;
   const std::int32_t* m = nullptr;
   const std::int32_t* accepted = nullptr;
@@ -192,6 +194,44 @@ void markov_finish(const std::int32_t* cand_idx, const float* cand_logits, const
                    std::int32_t* prev_cand, float* draft_logits, int V, std::int32_t* tokens, float* conf,
                    float* qstats, DraftParams* p, cudaStream_t stream);
 
+// ---- Adaptive Best-First Markov Tree Drafting ----------------------------------------------------------
+struct TreeCandEntry {
+  std::int32_t tok;
+  std::int8_t parent;
+  std::int8_t depth;
+  std::uint8_t used;
+  std::uint8_t pad;
+  float prob;
+  float joint;
+};
+
+struct TreeBuildState {
+  std::int32_t node_tok[TREE_MAX_M];
+  std::int8_t node_parent[TREE_MAX_M];
+  std::int8_t node_depth[TREE_MAX_M];
+  float node_prob[TREE_MAX_M];
+  float node_joint[TREE_MAX_M];
+  std::int32_t frontier_n;
+  TreeCandEntry frontier[32];
+};
+
+// Step s in 0..GAMMA-1: expands node s (reading state[0] for s==0 else state[parent[s]+1] and part[depth[s]]),
+// writes post-state to state[s+1] and latent[256].
+void markov_tree_step(int s, const __nv_bfloat16* rnn_w, const __nv_bfloat16* rnn_b, const __nv_bfloat16* w1,
+                      const float* part, const DraftParams* p, const TreeBuildState* tb, __nv_bfloat16* state,
+                      __nv_bfloat16* latent, cudaStream_t stream);
+
+// Step s in 0..GAMMA-1: scores all 1024 candidates at depth[s], pushes top-4 children into tb->frontier,
+// and pops the max-joint_prob unused candidate into node[s+1].
+void markov_tree_logits_and_pick(int s, const __nv_bfloat16* fold_w, const __nv_bfloat16* fold_b,
+                                 const float* cand_val, const std::int32_t* cand_idx, const __nv_bfloat16* latent,
+                                 const DraftParams* p, TreeBuildState* tb, float* cand_logits_row, cudaStream_t stream);
+
+// Finalizes TreePlan (parent, depth, conv_src, anc_mask) + tokens[0..6] + conf[0..6]=node_joint[1..7]
+// and advances p->draws & p->round_start.
+void markov_tree_finalize(const TreeBuildState* tb, DraftParams* p, TreePlan* tree, std::int32_t* tokens,
+                          float* conf, cudaStream_t stream);
+
 // ---- load time -----------------------------------------------------------------------------------------
 
 // fold_w = bf16(U hw), fold_b = bf16(U hb) in FP64, U = the unembedding as weights.dequant gives it
@@ -226,5 +266,13 @@ std::size_t sampled_accept_workspace_floats(int V);
 void sampled_accept(const float* p, const float* draft_logits, int V, const std::int32_t* drafts, int n,
                     float temperature, const float* qstats, const float* u, float* ws, float* resid,
                     AcceptResult* out, cudaStream_t stream);
+
+// Exact lossless tree acceptance (greedy and interval-partitioning sampled without replacement).
+// `tokens` is int64 [m] (rt_.tokens(), where tokens[0] = anchor and tokens[1..m-1] = draft tree nodes).
+void tree_greedy_accept(const std::int32_t* target, const std::int64_t* tokens, const TreePlan* tree, int m,
+                        TreeAcceptResult* out, cudaStream_t stream);
+
+void tree_sampled_accept(const float* p, int V, const std::int64_t* tokens, const TreePlan* tree, int m,
+                         const float* u, float* ws, float* resid, TreeAcceptResult* out, cudaStream_t stream);
 
 }  // namespace ingine::kernels::draft

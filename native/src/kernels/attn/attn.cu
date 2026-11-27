@@ -228,6 +228,7 @@ struct Params {
     int* counter;
     float* part;
     __nv_bfloat16* out;
+    const kernels::TreePlan* tree;  // optional tree mask/depth/conv plan for M > 1
     int zero;  // 0 at run time, opaque to the compiler (fenced griddepcontrol.wait)
 };
 
@@ -718,7 +719,8 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     // half-warp per row. Fixed trip counts and clamped rows (no branches), so the reductions of a warp's
     // rows overlap. Results: scaled q (fp32, M = 1) or exact bf16 q (M > 1), bf16-valued rel.
     auto tau_of = [&](int t) {
-        return p.log_scaling ? 1.f + 0.1f * logf(fmaxf(float(p0 + t + 1) * (1.f / 8192.f), 1.f)) : 1.f;
+        const int dt = (M > 1 && p.tree) ? int(p.tree->depth[t]) : t;
+        return p.log_scaling ? 1.f + 0.1f * logf(fmaxf(float(p0 + dt + 1) * (1.f / 8192.f), 1.f)) : 1.f;
     };
     if constexpr (M == 1) {  // 6 items, one per warp
         if (warp < 2 * GQA) {
@@ -804,20 +806,29 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             for (int m = 0; m < M; ++m) e[3 + m] = sm[L::X + (m * 2 + kv) * D + ch];
 #pragma unroll
             for (int m = 0; m < M; ++m) {
+                float e0 = e[m], e1 = e[m + 1], e2 = e[m + 2];
+                if constexpr (M > 1) {
+                    if (p.tree) {
+                        e0 = kernels::pick_reg(e, int(p.tree->conv_src[m][0]));
+                        e1 = kernels::pick_reg(e, int(p.tree->conv_src[m][1]));
+                        e2 = kernels::pick_reg(e, int(p.tree->conv_src[m][2]));
+                    }
+                }
+                const float taps[4] = {e0, e1, e2, e[m + 3]};
                 float y;
                 if constexpr (FULL) {  // dynamic conv, weights by lag (0 = current), / sqrt(9)
                     float o = 0.f;
 #pragma unroll
                     for (int lag = 0; lag < 4; ++lag) {
                         const float w = __fadd_rn(sm[L::W + (kv * 4 + lag) * D + ch], sm[L::DYN + (m * 2 + kv) * 4 + lag]);
-                        o = __fadd_rn(o, __fmul_rn(w, e[m + 3 - lag]));
+                        o = __fadd_rn(o, __fmul_rn(w, taps[3 - lag]));
                     }
                     y = __fmul_rn(__fadd_rn(o, e[m + 3]), INV_3);
                 } else {  // static conv, conv1d order (tap 3 = current), / sqrt(5)
                     const float* w = sm + L::W + (kv * D + ch) * 4;
-                    float o = __fmul_rn(w[0], e[m]);
+                    float o = __fmul_rn(w[0], taps[0]);
 #pragma unroll
-                    for (int j = 1; j < 4; ++j) o = __fadd_rn(o, __fmul_rn(w[j], e[m + j]));
+                    for (int j = 1; j < 4; ++j) o = __fadd_rn(o, __fmul_rn(w[j], taps[j]));
                     y = __fmul_rn(__fadd_rn(o, e[m + 3]), INV_SQRT5);
                 }
                 nkf[(kv * M + m) * D + ch] = bf16r(y);
@@ -1258,9 +1269,13 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
 #pragma unroll
                 for (int v = 0; v < 4; ++v) {  // (key gid | gid + 8, row 2 t4 | 2 t4 + 1)
                     const int key = km * 16 + gid + (v >> 1) * 8, row = r0 + (v & 1), t = row / GQA, j = base + key;
-                    const int kp = is_new ? (key < M ? p0 + key : -1) : (j < L_old ? (FULL ? j : kps[st * KT + key]) : -1);
-                    const int d = p0 + t - kp;
-                    const bool ok = row < ROWS && kp >= 0 && d >= 0 && (is_new || (kp < p0 && (FULL || d < WIN)));
+                    const int t_pos = p0 + (p.tree ? int(p.tree->depth[t]) : t);
+                    const int kp = is_new ? (key < M ? p0 + (p.tree ? int(p.tree->depth[key]) : key) : -1)
+                                          : (j < L_old ? (FULL ? j : kps[st * KT + key]) : -1);
+                    const int d = t_pos - kp;
+                    const bool ok = row < ROWS && kp >= 0 && d >= 0 &&
+                                    (is_new ? (!p.tree || (((p.tree->anc_mask[t] >> key) & 1u) != 0))
+                                            : (kp < p0 && (FULL || d < WIN)));
                     float s = a4[jt][v] * QSCALE;
                     if (ok && d < EXT) {  // bias bf16(rel[row] . rel_proj[:, d])
                         const float* rl = sm + L::RELD + row * DREL;
@@ -1682,6 +1697,7 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     p.counter = static_cast<int*>(a.workspace);
     p.part = reinterpret_cast<float*>(static_cast<char*>(a.workspace) + WS_PART);
     p.out = a.out;
+    p.tree = a.tree;
     const Kernel k = full ? (a.cache_ld2 ? select<true, 3>(M)
                                          : (a.cache_tq4 ? select<true, 2>(M)
                                                         : (a.cache_fp8 ? select<true, 1>(M) : select<true, 0>(M))))

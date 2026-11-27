@@ -106,4 +106,148 @@ void sampled_accept(const float* p, const float* draft_logits, int V, const std:
              static_cast<const AcceptResult*>(out));
 }
 
+namespace {
+
+__global__ void tree_greedy_accept_kernel(const std::int32_t* __restrict__ target,
+                                          const std::int64_t* __restrict__ tokens,
+                                          const TreePlan* __restrict__ tree, int m,
+                                          TreeAcceptResult* __restrict__ out) {
+  int cur = 0;
+  int acc = 0;
+  out->path[0] = 0;
+  while (acc < m - 1) {
+    const std::int32_t want = target[cur];
+    int hit = -1;
+    for (int c = cur + 1; c < m; ++c) {
+      if (int(tree->parent[c]) == cur && int(tokens[c]) == want) {
+        hit = c;
+        break;
+      }
+    }
+    if (hit < 0) {
+      out->next = want;
+      out->last_node = cur;
+      out->accepted = acc;
+      return;
+    }
+    out->tokens[acc] = want;
+    ++acc;
+    out->path[acc] = hit;
+    cur = hit;
+  }
+  out->next = target[cur];
+  out->last_node = cur;
+  out->accepted = acc;
+}
+
+// Exact lossless multi-child tree rejection sampling (interval partitioning over distinct sibling candidates).
+__global__ void __launch_bounds__(R_THREADS)
+tree_residual_kernel(const float* p, int V, const std::int64_t* tokens, const TreePlan* tree, int m, const float* u,
+                     float* ws, float* resid, TreeAcceptResult* out) {
+  __shared__ int sh_last;
+  __shared__ int sh_nrej;
+  __shared__ int sh_rej[TREE_MAX_M];
+  __shared__ float scratch[33];
+  pdl_trigger();
+  pdl_wait();
+  if (threadIdx.x == 0) {
+    int cur = 0;
+    int acc = 0;
+    int path_local[TREE_MAX_M];
+    int tok_local[TREE_MAX_M];
+    path_local[0] = 0;
+    while (acc < m - 1) {
+      const float ud = u[acc];
+      float cum = 0.f;
+      int hit = -1;
+      for (int c = cur + 1; c < m; ++c) {
+        if (int(tree->parent[c]) == cur) {
+          const int tok = int(tokens[c]);
+          cum += p[size_t(cur) * V + tok];
+          if (ud < cum) {
+            hit = c;
+            break;
+          }
+        }
+      }
+      if (hit < 0) break;
+      tok_local[acc] = int(tokens[hit]);
+      ++acc;
+      path_local[acc] = hit;
+      cur = hit;
+    }
+    int nrej = 0;
+    for (int c = cur + 1; c < m; ++c) {
+      if (int(tree->parent[c]) == cur && nrej < TREE_MAX_M) {
+        sh_rej[nrej++] = int(tokens[c]);
+      }
+    }
+    sh_last = cur;
+    sh_nrej = nrej;
+    if (blockIdx.x == 0) {
+      out->accepted = acc;
+      out->last_node = cur;
+      for (int i = 0; i <= acc; ++i) out->path[i] = path_local[i];
+      for (int i = 0; i < acc; ++i) out->tokens[i] = tok_local[i];
+    }
+  }
+  __syncthreads();
+  const float* pa = p + size_t(sh_last) * V;
+  const int nrej = sh_nrej;
+  float s = 0.f;
+  const int x0 = blockIdx.x * R_SPAN;
+#pragma unroll
+  for (int j = 0; j < R_PER; ++j) {
+    const int x = x0 + j * R_THREADS + threadIdx.x;
+    if (x >= V) break;
+    bool rejected = false;
+    for (int r = 0; r < nrej; ++r) {
+      if (x == sh_rej[r]) {
+        rejected = true;
+        break;
+      }
+    }
+    const float w = rejected ? 0.f : pa[x];
+    resid[x] = w;
+    s += w;
+  }
+  s = block_sum(s, scratch);
+  if (threadIdx.x == 0) ws[blockIdx.x] = s;
+}
+
+__global__ void __launch_bounds__(R_THREADS)
+tree_residual_fallback_kernel(const float* p, int V, const float* ws, float* resid, const TreeAcceptResult* out) {
+  __shared__ float scratch[33];
+  pdl_trigger();
+  pdl_wait();
+  float s = 0.f;
+  for (int b = threadIdx.x; b < residual_blocks(V); b += R_THREADS) s += ws[b];
+  if (block_sum(s, scratch) > 0.f) return;
+  const float* pa = p + size_t(out->last_node) * V;
+  const int x0 = blockIdx.x * R_SPAN;
+#pragma unroll
+  for (int j = 0; j < R_PER; ++j) {
+    const int x = x0 + j * R_THREADS + threadIdx.x;
+    if (x < V) resid[x] = pa[x];
+  }
+}
+
+}  // namespace
+
+void tree_greedy_accept(const std::int32_t* target, const std::int64_t* tokens, const TreePlan* tree, int m,
+                        TreeAcceptResult* out, cudaStream_t stream) {
+  if (m < 2 || m > TREE_MAX_M) throw std::invalid_argument("tree_greedy_accept: m must be in 2..8");
+  tree_greedy_accept_kernel<<<1, 1, 0, stream>>>(target, tokens, tree, m, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void tree_sampled_accept(const float* p, int V, const std::int64_t* tokens, const TreePlan* tree, int m,
+                         const float* u, float* ws, float* resid, TreeAcceptResult* out, cudaStream_t stream) {
+  if (m < 2 || m > TREE_MAX_M) throw std::invalid_argument("tree_sampled_accept: m must be in 2..8");
+  const dim3 blocks(residual_blocks(V));
+  launch_pdl(tree_residual_kernel, blocks, dim3(R_THREADS), stream, p, V, tokens, tree, m, u, ws, resid, out);
+  launch_pdl(tree_residual_fallback_kernel, blocks, dim3(R_THREADS), stream, p, V, static_cast<const float*>(ws), resid,
+             static_cast<const TreeAcceptResult*>(out));
+}
+
 }  // namespace ingine::kernels::draft

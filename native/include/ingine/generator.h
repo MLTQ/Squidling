@@ -93,7 +93,8 @@ struct RuntimeOptions {
   int prefill_chunk = 3072;
   // Max global ring slots for the DSpark speculative drafter (<= 65536; 8192 saves ~0.24 GB with zero target loss).
   int draft_ctx = 65536;
-  bool dense_fp8 = true, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, spec = false;
+  bool dense_fp8 = true, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, spec = false,
+       spec_tree = false;
   // Keep embed.weight (0.93 GB BF16) in pinned CPU RAM via zero-copy PCIe reads (bit-exact, <2 us/step).
   bool embed_cpu = false;
   // Requantize up to N of the 4 MXFP8 MoE layers (L20..23) to NVFP4 on load (0 = off, 3 = L20..22, 4 = L20..23).

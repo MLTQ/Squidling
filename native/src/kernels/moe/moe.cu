@@ -383,7 +383,7 @@ __global__ void __launch_bounds__(DOWN_WARPS * 32)
 moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ idx, const float* __restrict__ wts,
                 const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
                 int M, const float* __restrict__ conv_w, float* __restrict__ conv_state, float* __restrict__ out,
-                float* __restrict__ conv_hist) {
+                float* __restrict__ conv_hist, const kernels::TreePlan* __restrict__ tree) {
     constexpr int K = I, R = H;
     constexpr int CB = Layout<FMT>::code_bytes(K), SB = Layout<FMT>::scale_bytes(K);
     __shared__ float part[DOWN_WARPS][32][4];        // per-warp partial dots of the current round
@@ -490,9 +490,15 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
         for (int m = 0; m < MAXM; ++m) {
             if (m < M) {
                 // same op order and roundings as model.static_conv in FP32 (bit-exact)
-                float acc = __fmul_rn(cw.x, ext[m]);
-                acc = __fadd_rn(acc, __fmul_rn(cw.y, ext[m + 1]));
-                acc = __fadd_rn(acc, __fmul_rn(cw.z, ext[m + 2]));
+                float e0 = ext[m], e1 = ext[m + 1], e2 = ext[m + 2];
+                if (tree && M > 1) {
+                    e0 = kernels::pick_reg(ext, int(tree->conv_src[m][0]));
+                    e1 = kernels::pick_reg(ext, int(tree->conv_src[m][1]));
+                    e2 = kernels::pick_reg(ext, int(tree->conv_src[m][2]));
+                }
+                float acc = __fmul_rn(cw.x, e0);
+                acc = __fadd_rn(acc, __fmul_rn(cw.y, e1));
+                acc = __fadd_rn(acc, __fmul_rn(cw.z, e2));
                 acc = __fadd_rn(acc, __fmul_rn(cw.w, ext[m + 3]));
                 out[static_cast<size_t>(m) * H + ch] = __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5);
                 if (conv_hist) conv_hist[static_cast<size_t>(m) * H + ch] = ext[m + 3];  // for rollback
@@ -546,14 +552,14 @@ void moe_up(const __nv_bfloat16* x, int M, const int* idx, const void* w13, cons
 
 void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
               const void* w2_scale, const float* w2_factor, Format fmt, const float* conv_w, float* conv_state,
-              float* out, float* conv_hist, bool pdl, cudaStream_t stream) {
+              float* out, float* conv_hist, bool pdl, cudaStream_t stream, const kernels::TreePlan* tree) {
     require(M >= 1 && M <= MAXM, "M must be in 1..8");
     require(act && idx && wts && w2 && w2_scale && conv_w && conv_state && out, "moe_down: null argument");
     require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
     const bool nv = fmt == Format::NVFP4;
     launch(nv ? moe_down_kernel<0> : moe_down_kernel<1>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act, idx,
            wts, static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale), nv ? w2_factor : nullptr,
-           M, conv_w, conv_state, out, conv_hist);
+           M, conv_w, conv_state, out, conv_hist, tree);
 }
 
 }  // namespace ingine::kernels::moe

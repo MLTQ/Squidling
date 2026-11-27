@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1, prefill_chunk = 3072,
       draft_ctx = 65536, experts_fp4 = 0, loop_passes = 3;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false,
-       kv_sidecar = false, embed_cpu = false, spec = false, no_vision = false;
+       kv_sidecar = false, embed_cpu = false, spec = false, spec_tree = false, no_vision = false;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   double spec_threshold = 0.8, fake_delay = 0.02;
   // sampling defaults; negative: from generation_config.json
@@ -98,6 +98,7 @@ int main(int argc, char** argv) {
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
   ap.flag("--dense-fp8", "FP8 E4M3 dense projections and head (row scales)", &dense_fp8);
   ap.flag("--spec", "DSpark speculative decoding (mtp.safetensors drafter)", &spec);
+  ap.flag("--spec-tree", "Adaptive best-first Markov tree speculation (with --spec)", &spec_tree);
   ap.flag("--kv-fp8", "FP8 E4M3 full-attention KV caches (half the memory; needed for 262144 positions on 32 GB)",
           &kv_fp8);
   ap.flag("--kv-tq4", "TurboQuant 4-bit FWHT full-attention KV caches (8.25 KiB/token; 256K-384K on 24 GB)",
@@ -181,6 +182,7 @@ int main(int argc, char** argv) {
       options.embed_cpu = embed_cpu;
       options.experts_fp4 = experts_fp4;
       options.spec = spec;
+      options.spec_tree = spec_tree;
       options.spec_threshold = float(spec_threshold);
       options.park_mb = park_mb;
       options.vision = !no_vision;
