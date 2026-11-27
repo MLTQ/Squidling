@@ -63,6 +63,34 @@ Free **`3.86 GB`** on the RTX 4090 (`20.75 GB → 16.89 GB`) with **zero loss in
 - `--draft-ctx 8192`: Caps the DSpark drafter global ring (**-0.24 GB**, lossless).
 - Combined with `--kv-sidecar --max-ctx 524288` (3.19 GiB KV on 2070S), leaves **~4.3 GiB free on the RTX 4090 AND ~4.3 GiB free on the RTX 2070 SUPER** (or **~5.9 GiB free on 2070S** at 256K) to run co-resident TTS/STT models (e.g. Scuttle, ReverbTTS) simultaneously!
 
+### 6. `squidling-es` — Inference-Only Evolution Strategies (+ EGGROLL) & Continual Tool Internalization
+Implemented in [es_engine.h](native/src/model/es_engine.h), [es_engine.cu](native/src/model/es_engine.cu), [apps/es/main.cpp](native/apps/es/main.cpp), and [tools/es/train_es.py](tools/es/train_es.py):
+- **Zero-Backprop In-Place GPU Evolution:** Maintains FP32 master weights on selectable BF16/FP32 control subsets (`routers`, looped `gates`, `wo_top`, `wo`, `wproj`) plus sparse skill-surface `unembed` rows, syncing live GPU buffers in-place with Philox-4x32-10 Gaussian (arXiv:2509.24372) or low-rank **EGGROLL** perturbations so **100% of captured CUDA graphs and `--spec` decode at full speed (~205–230+ tok/s)** with zero re-capture.
+- **Anti-Forgetting Stack:**
+  - All 128 quantized MoE experts remain frozen.
+  - **In-Loop Nullspace KL Projection (`--kl-beta`)** scores exact full-200K-vocabulary `KL(P_base || P_cur)` on general-purpose anchors inside every perturbation, plus instant host-RAM rollback if `--max-kl` is ever crossed.
+  - **Portable `.safetensors` Overlays (`--es-weights`):** Base weights are never modified. Load evolved overlays directly in `ingine-serve`, `ingine-bench`, or `ingine-validate` with zero inference overhead.
+- **Live Proof-of-Learning (`vz` / Vizier zero-prompt tool internalization on RTX 4090):**
+  - Stage 1A (29 surgical `vz` tool-surface readout rows, `3.6s`): NLL `8.55 → 0.197`, **`anchor_KL = 0.0010`**, negative discipline **`100.0%`**.
+  - Stage 2 (Pure RLVR ES on `routers,gates` at `227 tok/s`): held-out zero-prompt reward **`0.286 → 0.720`** (positive `vz` instinct `0.000 → 0.608`, negative discipline **`100.0%`** on unseen `chmod`/`git diff`/`math`/`ssh-keygen`), verified on unseen `ingine-validate` goldens at **`93.9%` top-1 agreement** and **`0.0650` mean KL** (`abl_kv16_chat` prefill KL `2.92e-9`).
+
+```bash
+# Teach Squidling any CLI tool (zero-prompt skill internalization + RLVR + KL guard)
+python3 tools/es/train_es.py --task tool --skill tools/es/skills/vizier.json \
+  --es-targets routers,gates --es-mode eggroll --es-rank 1
+
+# Or run the arXiv:2509.24372 Countdown RLVR benchmark
+python3 tools/es/train_es.py --task countdown --es-targets routers,gates --es-mode eggroll --es-rank 1
+
+# Serve Squidling with your evolved overlay (0% speed penalty!)
+CUDA_DEVICE_ORDER=PCI_BUS_ID ./native/build/apps/serve/ingine-serve \
+  --model-dir models/Inkling-2-Mini \
+  --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \
+  --es-weights es_runs/vizier_surgical/vizier_evolved.safetensors \
+  --engine --dense-fp8 --kv-loopdelta --kv-sidecar --embed-cpu --experts-fp4 4 \
+  --prefill-chunk 1024 --draft-ctx 8192 --spec --max-ctx 524288
+```
+
 #### Measured Multi-GPU Benchmarks (RTX 4090 + RTX 2070 SUPER, LoopDelta-TQ, 16-Token Tiled + `m16n8k8` Tensor Cores)
 
 - **Needle-in-a-Haystack (70,642 tokens, passphrase buried at 35% depth, full Slim+Fast stack):**

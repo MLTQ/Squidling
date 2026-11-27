@@ -17,3 +17,5 @@ results/serve-*.log
 /work
 # native (C++) build trees
 /native/build*
+# squidling-es checkpoints and logs
+/es_runs

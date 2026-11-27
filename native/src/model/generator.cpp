@@ -8,22 +8,28 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "model/drafter.h"
+#include "model/es_engine.h"
 #include "model/prefill.h"
 #include "model/runtime.h"
 #include "model/spec.h"
+#include "model/tap_stream.h"
 #include "model/vision.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <deque>
 #include <mutex>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace ingine::model {
 namespace {
@@ -55,6 +61,42 @@ class EngineGenerator final : public Generator {
 
   bool supports_images() const override { return vision_ != nullptr; }
 
+  Runtime& runtime() { return rt_; }
+  int device() const { return device_; }
+
+  void invalidate_state() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CUDA_CHECK(cudaSetDevice(device_));
+    forget_state();
+    parked_.clear();
+  }
+
+  // Runs Prefiller over `ids` (resetting state first) and invokes `on_chunk_taps(chunk_start, T, taps_ptr)`
+  // for every chunk. `taps_ptr` is device bf16 [T, NUM_TAPS, HIDDEN].
+  void prefill_with_taps(std::span<const std::int32_t> ids,
+                         const std::function<void(int, int, const __nv_bfloat16*)>& on_chunk_taps) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CUDA_CHECK(cudaSetDevice(device_));
+    forget_state();
+    parked_.clear();
+    State& st = rt_.state();
+    const cudaStream_t s = rt_.stream();
+    reset_state(st, s);
+    st.length = 0;
+    if (!taps_.p) taps_ = DeviceBuffer(std::size_t(options_.prefill_chunk) * NUM_TAPS * HIDDEN * 2);
+    const std::size_t chunk = std::size_t(options_.prefill_chunk);
+    for (std::size_t pos = 0; pos < ids.size(); pos += chunk) {
+      const int T = int(std::min(chunk, ids.size() - pos));
+      CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, ids.data() + pos, std::size_t(T) * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, s));
+      Tensor taps = rm(taps_.p, DType::BF16, {T, NUM_TAPS, HIDDEN});
+      prefiller_.run(st, static_cast<const std::int32_t*>(chunk_tokens_.p), T, int(pos),
+                     static_cast<float*>(logits_.p), &taps, {});
+      on_chunk_taps(int(pos), T, static_cast<const __nv_bfloat16*>(taps_.p));
+    }
+    forget_state();
+  }
+
  private:
   EngineGenerator(const RuntimeOptions& options, std::unique_ptr<Runtime> runtime)
       : options_(options),
@@ -73,6 +115,10 @@ class EngineGenerator final : public Generator {
       drafter_->capture();
       taps_ = DeviceBuffer(std::size_t(options.prefill_chunk) * NUM_TAPS * HIDDEN * 2);
       spec_ = std::make_unique<SpecLoop>(rt_, *drafter_);
+    }
+    if (!options.tap_socket.empty()) {
+      tap_streamer_ = std::make_unique<TapStreamer>(options.tap_socket);
+      if (!taps_.p) taps_ = DeviceBuffer(std::size_t(options.prefill_chunk) * NUM_TAPS * HIDDEN * 2);
     }
     // checkpoint layout: target state | drafter context | last prompt logits
     checkpoint_drafter_ = carved(rt_.checkpoint_bytes());
@@ -135,12 +181,14 @@ class EngineGenerator final : public Generator {
         t = std::chrono::steady_clock::now();
         if (max_new_tokens > 0) {
           drafter_->set_seed(rng.seed);
-          spec_->generate(token, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats, tokens_in_state_);
+          spec_->generate(token, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats, tokens_in_state_,
+                          tap_streamer_.get());
         }
       } else {
         decode(n, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats, t);
       }
       CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+      if (tap_streamer_) tap_streamer_->emit_idle(int(tokens_in_state_.size()));
     } catch (...) {
       forget_state();
       throw;
@@ -243,7 +291,11 @@ class EngineGenerator final : public Generator {
       }
       tokens_in_state_.push_back(token);
       if (i + 2 < max_new_tokens) launch(n + i + 1);
-      token = rt_.chain_token(n + i + 1);
+      const std::int32_t next_tok = rt_.chain_token(n + i + 1);
+      if (tap_streamer_) {
+        tap_streamer_->emit_device(rt_.buffers(1).taps.data, 0, nullptr, TapPhase::Decode, token, n + i);
+      }
+      token = next_tok;
     }
   }
 
@@ -337,12 +389,17 @@ class EngineGenerator final : public Generator {
       CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, ids.data() + s, std::size_t(T) * sizeof(std::int32_t),
                                  cudaMemcpyHostToDevice, stream));
       Tensor taps;
-      if (drafter_) taps = rm(taps_.p, DType::BF16, {T, NUM_TAPS, HIDDEN});
+      const bool need_taps = drafter_ != nullptr || tap_streamer_ != nullptr;
+      if (need_taps) taps = rm(taps_.p, DType::BF16, {T, NUM_TAPS, HIDDEN});
       prefiller_.run(st, static_cast<const std::int32_t*>(chunk_tokens_.p), T, int(s), static_cast<float*>(logits_.p),
-                     drafter_ ? &taps : nullptr, rows);
+                     need_taps ? &taps : nullptr, rows);
       if (drafter_) {
         drafter_->note_tokens(ids.subspan(s, std::size_t(T)));  // the prompt's tokens join the drafter's shortlist
         drafter_->commit(taps, int(s));
+      }
+      if (tap_streamer_ && T > 0) {
+        tap_streamer_->emit_device(taps_.p, T - 1, stream, TapPhase::Prefill, ids[s + std::size_t(T - 1)],
+                                   int(s) + T - 1);
       }
     }
     if (!encoded.empty()) CUDA_CHECK(cudaStreamSynchronize(stream));  // queued chunks read the rows freed here
@@ -517,6 +574,7 @@ class EngineGenerator final : public Generator {
   Prefiller prefiller_;
   std::unique_ptr<Drafter> drafter_;
   std::unique_ptr<SpecLoop> spec_;
+  std::unique_ptr<TapStreamer> tap_streamer_;
   std::unique_ptr<VisionEncoder> vision_;  // image input (RuntimeOptions::vision)
   DeviceBuffer chunk_tokens_, logits_, token_, taps_;
   PinnedHostBuffer host_token_;
@@ -534,6 +592,457 @@ class EngineGenerator final : public Generator {
   std::mutex mutex_;
 };
 
+class EsSessionImpl final : public EsSession {
+ public:
+  EsSessionImpl(const RuntimeOptions& options, EsTargetMask targets, EsMode mode, int eggroll_rank) {
+    RuntimeOptions opt = options;
+    opt.park_mb = 0;  // never cache KV states across ES weight perturbations
+    gen_ = std::make_unique<EngineGenerator>(opt);
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    es_ = std::make_unique<EsEngine>(gen_->runtime().mutable_weights(), targets, mode, eggroll_rank,
+                                     gen_->runtime().stream());
+    xf_batch_ = DeviceBuffer(std::size_t(kBatch) * HIDDEN * sizeof(__nv_bfloat16));
+    logits_batch_ = DeviceBuffer(std::size_t(kBatch) * UNPADDED_VOCAB * sizeof(float));
+    base_logits_buf_ = DeviceBuffer(std::size_t(kAnchorRows) * UNPADDED_VOCAB * sizeof(float));
+    targets_batch_ = DeviceBuffer(std::size_t(kBatch) * sizeof(std::int32_t));
+    nll_accum_ = DeviceBuffer(sizeof(double));
+  }
+
+  Generator& generator() override { return *gen_; }
+  EsStats stats() const override { return es_->stats(); }
+
+  void perturb(std::uint64_t seed, float sigma, float sign) override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    gen_->invalidate_state();
+    es_->perturb(seed, sigma, sign, gen_->runtime().stream());
+    CUDA_CHECK(cudaStreamSynchronize(gen_->runtime().stream()));
+  }
+
+  double update(const std::vector<EsWeightedSeed>& updates) override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    gen_->invalidate_state();
+    return es_->update(updates, gen_->runtime().stream());
+  }
+
+  void save_safetensors(const std::filesystem::path& path) const override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    es_->save_safetensors(path, gen_->runtime().stream());
+  }
+
+  void load_safetensors(const std::filesystem::path& path) override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    gen_->invalidate_state();
+    es_->load_safetensors(path, gen_->runtime().stream());
+  }
+
+  void snapshot_ram() override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    es_->snapshot_ram(gen_->runtime().stream());
+  }
+
+  void restore_ram() override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    gen_->invalidate_state();
+    es_->restore_ram(gen_->runtime().stream());
+  }
+
+  ReadoutResult fit_unembed_skill(const std::vector<ReadoutItem>& items,
+                                  const std::vector<std::vector<std::int32_t>>& anchor_prompts,
+                                  const std::vector<std::int32_t>& allowed_token_ids, int steps, float lr,
+                                  float kl_beta, float l2_reg) override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    const cudaStream_t s = gen_->runtime().stream();
+    const Dense& unembed = gen_->runtime().weights().unembed;
+    const kernels::dense::Matrix head_mat{unembed.w.data,
+                                          unembed.fp8() ? static_cast<const float*>(unembed.scale.data) : nullptr,
+                                          UNPADDED_VOCAB};
+
+    // 1. Collect sorted unique skill token IDs (union with any prior continual-learning rows)
+    std::set<std::int32_t> id_set(es_->sparse_unembed_ids().begin(), es_->sparse_unembed_ids().end());
+    if (!allowed_token_ids.empty()) {
+      for (std::int32_t tid : allowed_token_ids) {
+        if (tid >= 0 && tid < UNPADDED_VOCAB) id_set.insert(tid);
+      }
+    } else {
+      for (const auto& it : items) {
+        for (std::int32_t tid : it.target_ids) {
+          if (tid >= 0 && tid < UNPADDED_VOCAB) id_set.insert(tid);
+        }
+      }
+    }
+    std::vector<std::int32_t> skill_ids(id_set.begin(), id_set.end());
+    const int K = int(skill_ids.size());
+    std::unordered_map<std::int32_t, int> id_to_k;
+    for (int k = 0; k < K; ++k) id_to_k[skill_ids[k]] = k;
+
+    ReadoutResult res;
+    res.num_skill_tokens = K;
+    if (K == 0 || items.empty()) return res;
+
+    // 2. Read base FP32 rows for skill_ids
+    std::vector<float> W_base = read_sparse_unembed_rows(gen_->runtime().weights(), skill_ids, s);
+    std::vector<float> W = W_base;
+
+    struct TrainRow {
+      std::vector<float> h;  // [HIDDEN]
+      int target_k = -1;
+      double log_z_rest = 0.0;
+      float weight = 1.0f;
+    };
+    struct AnchorRow {
+      std::vector<float> h;  // [HIDDEN]
+      double log_z_rest = 0.0;
+      double lse_base = 0.0;
+      std::vector<double> p_base;  // [K]
+      std::vector<double> z_base;  // [K]
+    };
+
+    std::vector<TrainRow> train_rows;
+    std::vector<AnchorRow> anchor_rows;
+    std::vector<__nv_bfloat16> h_xf_bf16(std::size_t(kBatch) * HIDDEN);
+    std::vector<float> h_logits(std::size_t(kBatch) * UNPADDED_VOCAB);
+
+    auto extract_batch = [&](const __nv_bfloat16* src_taps, int M,
+                             const std::function<void(int, const float*, const float*)>& on_row) {
+      CUDA_CHECK(cudaMemcpy2DAsync(xf_batch_.p, std::size_t(HIDDEN) * 2, src_taps,
+                                   std::size_t(NUM_TAPS) * HIDDEN * 2, std::size_t(HIDDEN) * 2, M,
+                                   cudaMemcpyDeviceToDevice, s));
+      kernels::dense::head(static_cast<const __nv_bfloat16*>(xf_batch_.p), M, head_mat,
+                           static_cast<float*>(logits_batch_.p), false, s);
+      CUDA_CHECK(cudaMemcpyAsync(h_xf_bf16.data(), xf_batch_.p, std::size_t(M) * HIDDEN * 2, cudaMemcpyDeviceToHost, s));
+      CUDA_CHECK(cudaMemcpyAsync(h_logits.data(), logits_batch_.p, std::size_t(M) * UNPADDED_VOCAB * 4,
+                                 cudaMemcpyDeviceToHost, s));
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      std::vector<float> hf(HIDDEN);
+      for (int m = 0; m < M; ++m) {
+        for (int j = 0; j < HIDDEN; ++j) hf[j] = __bfloat162float(h_xf_bf16[std::size_t(m) * HIDDEN + j]);
+        on_row(m, hf.data(), h_logits.data() + std::size_t(m) * UNPADDED_VOCAB);
+      }
+    };
+
+    auto compute_stats = [&](const float* logits, double& log_z_rest, double& lse_base, std::vector<double>* p_base,
+                             std::vector<double>* z_base) {
+      float mx = -1e30f;
+      for (int v = 0; v < UNPADDED_VOCAB; ++v) mx = std::max(mx, logits[v]);
+      double sum_all = 0.0;
+      for (int v = 0; v < UNPADDED_VOCAB; ++v) sum_all += std::exp(double(logits[v] - mx));
+      double sum_s = 0.0;
+      for (int k = 0; k < K; ++k) sum_s += std::exp(double(logits[skill_ids[k]] - mx));
+      const double sum_rest = std::max(1e-30, sum_all - sum_s);
+      log_z_rest = double(mx) + std::log(sum_rest);
+      lse_base = double(mx) + std::log(sum_all);
+      if (p_base && z_base) {
+        p_base->resize(K);
+        z_base->resize(K);
+        for (int k = 0; k < K; ++k) {
+          const double zv = double(logits[skill_ids[k]]);
+          (*z_base)[k] = zv;
+          (*p_base)[k] = std::exp(zv - lse_base);
+        }
+      }
+    };
+
+    // 3a. Extract training hidden states & exact Z_rest
+    for (const auto& it : items) {
+      if (it.prompt_ids.empty() || it.target_ids.empty()) continue;
+      const int P = int(it.prompt_ids.size());
+      const int T_tgt = int(it.target_ids.size());
+      std::vector<std::int32_t> seq;
+      seq.reserve(std::size_t(P + T_tgt - 1));
+      seq.insert(seq.end(), it.prompt_ids.begin(), it.prompt_ids.end());
+      seq.insert(seq.end(), it.target_ids.begin(), it.target_ids.end() - 1);
+      gen_->prefill_with_taps(seq, [&](int chunk_start, int T, const __nv_bfloat16* taps) {
+        const int g_lo = std::max(chunk_start, P - 1);
+        const int g_hi = std::min(chunk_start + T, P + T_tgt - 1);
+        for (int g = g_lo; g < g_hi; g += kBatch) {
+          const int M = std::min(kBatch, g_hi - g);
+          const int local_start = g - chunk_start;
+          const __nv_bfloat16* src = taps + (std::size_t(local_start) * NUM_TAPS + (NUM_TAPS - 1)) * HIDDEN;
+          extract_batch(src, M, [&](int m, const float* hf, const float* logits) {
+            const std::int32_t tid = it.target_ids[std::size_t(g + m - (P - 1))];
+            auto f = id_to_k.find(tid);
+            if (f == id_to_k.end()) return;
+            TrainRow tr;
+            tr.h.assign(hf, hf + HIDDEN);
+            tr.target_k = f->second;
+            tr.weight = it.weight;
+            double lse = 0.0;
+            compute_stats(logits, tr.log_z_rest, lse, nullptr, nullptr);
+            train_rows.push_back(std::move(tr));
+          });
+        }
+      });
+    }
+
+    // 3b. Extract anchor hidden states & exact base probabilities on general prompts
+    for (const auto& ids : anchor_prompts) {
+      if (ids.empty()) continue;
+      const int n = int(ids.size());
+      const int k_rows = std::min(kBatch, std::min(8, n));
+      const int start_pos = n - k_rows;
+      gen_->prefill_with_taps(ids, [&](int chunk_start, int T, const __nv_bfloat16* taps) {
+        const int g_lo = std::max(chunk_start, start_pos);
+        const int g_hi = chunk_start + T;
+        for (int g = g_lo; g < g_hi; g += kBatch) {
+          const int M = std::min(kBatch, g_hi - g);
+          const int local_start = g - chunk_start;
+          const __nv_bfloat16* src = taps + (std::size_t(local_start) * NUM_TAPS + (NUM_TAPS - 1)) * HIDDEN;
+          extract_batch(src, M, [&](int, const float* hf, const float* logits) {
+            AnchorRow ar;
+            ar.h.assign(hf, hf + HIDDEN);
+            compute_stats(logits, ar.log_z_rest, ar.lse_base, &ar.p_base, &ar.z_base);
+            anchor_rows.push_back(std::move(ar));
+          });
+        }
+      });
+    }
+
+    res.num_train_positions = int(train_rows.size());
+    res.num_anchor_positions = int(anchor_rows.size());
+    if (train_rows.empty()) return res;
+
+    double sum_w = 0.0;
+    for (const auto& tr : train_rows) sum_w += double(tr.weight);
+
+    // 4. Exact final-readout Adam optimization (zero backprop through the 24-layer transformer!)
+    std::vector<float> grad(std::size_t(K) * HIDDEN, 0.f);
+    std::vector<float> m1(std::size_t(K) * HIDDEN, 0.f);
+    std::vector<float> m2(std::size_t(K) * HIDDEN, 0.f);
+    std::vector<double> u_buf(K), z_buf(K), dth_buf(K), p_buf(K);
+
+    auto eval_step = [&](bool compute_grad, double& out_nll, double& out_kl) {
+      if (compute_grad) std::fill(grad.begin(), grad.end(), 0.f);
+      double nll_acc = 0.0;
+      for (const auto& tr : train_rows) {
+        double mx = tr.log_z_rest;
+        for (int k = 0; k < K; ++k) {
+          const float* wk = W.data() + std::size_t(k) * HIDDEN;
+          double dot = 0.0;
+          for (int j = 0; j < HIDDEN; ++j) dot += double(wk[j]) * double(tr.h[j]);
+          const double th = std::tanh(dot / 30.0);
+          const double zv = 30.0 * th;
+          u_buf[k] = dot;
+          z_buf[k] = zv;
+          dth_buf[k] = 1.0 - th * th;
+          if (zv > mx) mx = zv;
+        }
+        double zsum = std::exp(tr.log_z_rest - mx);
+        for (int k = 0; k < K; ++k) zsum += std::exp(z_buf[k] - mx);
+        const double lse = mx + std::log(zsum);
+        nll_acc += double(tr.weight) * (lse - z_buf[tr.target_k]);
+        if (compute_grad) {
+          const double sc = double(tr.weight) / sum_w;
+          for (int k = 0; k < K; ++k) {
+            const double pk = std::exp(z_buf[k] - lse);
+            const float coeff = float(sc * (pk - (k == tr.target_k ? 1.0 : 0.0)) * dth_buf[k]);
+            float* gk = grad.data() + std::size_t(k) * HIDDEN;
+            for (int j = 0; j < HIDDEN; ++j) gk[j] += coeff * tr.h[j];
+          }
+        }
+      }
+      out_nll = nll_acc / sum_w;
+
+      double kl_acc = 0.0;
+      if (!anchor_rows.empty()) {
+        const double inv_a = 1.0 / double(anchor_rows.size());
+        for (const auto& ar : anchor_rows) {
+          double mx = ar.log_z_rest;
+          for (int k = 0; k < K; ++k) {
+            const float* wk = W.data() + std::size_t(k) * HIDDEN;
+            double dot = 0.0;
+            for (int j = 0; j < HIDDEN; ++j) dot += double(wk[j]) * double(ar.h[j]);
+            const double th = std::tanh(dot / 30.0);
+            const double zv = 30.0 * th;
+            z_buf[k] = zv;
+            dth_buf[k] = 1.0 - th * th;
+            if (zv > mx) mx = zv;
+          }
+          double zsum = std::exp(ar.log_z_rest - mx);
+          for (int k = 0; k < K; ++k) zsum += std::exp(z_buf[k] - mx);
+          const double lse = mx + std::log(zsum);
+          double row_kl = lse - ar.lse_base;
+          for (int k = 0; k < K; ++k) row_kl += ar.p_base[k] * (ar.z_base[k] - z_buf[k]);
+          kl_acc += std::max(0.0, row_kl);
+          if (compute_grad && kl_beta > 0.f) {
+            const double sc = double(kl_beta) * inv_a;
+            for (int k = 0; k < K; ++k) {
+              const double pk = std::exp(z_buf[k] - lse);
+              const float coeff = float(sc * (pk - ar.p_base[k]) * dth_buf[k]);
+              float* gk = grad.data() + std::size_t(k) * HIDDEN;
+              for (int j = 0; j < HIDDEN; ++j) gk[j] += coeff * ar.h[j];
+            }
+          }
+        }
+        out_kl = kl_acc * inv_a;
+      } else {
+        out_kl = 0.0;
+      }
+      if (compute_grad && l2_reg > 0.f) {
+        const std::size_t n = W.size();
+        for (std::size_t i = 0; i < n; ++i) grad[i] += l2_reg * (W[i] - W_base[i]);
+      }
+    };
+
+    double init_kl = 0.0;
+    eval_step(false, res.init_nll, init_kl);
+
+    const float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
+    double cur_nll = res.init_nll, cur_kl = init_kl;
+    for (int st = 1; st <= steps; ++st) {
+      eval_step(true, cur_nll, cur_kl);
+      const float prog = float(st - 1) / float(std::max(1, steps));
+      const float step_lr = lr * (0.1f + 0.9f * 0.5f * (1.0f + std::cos(3.14159265f * prog)));
+      const float bc1 = 1.0f - std::pow(b1, float(st));
+      const float bc2 = 1.0f - std::pow(b2, float(st));
+      const std::size_t n = W.size();
+      for (std::size_t i = 0; i < n; ++i) {
+        const float g = grad[i];
+        m1[i] = b1 * m1[i] + (1.0f - b1) * g;
+        m2[i] = b2 * m2[i] + (1.0f - b2) * g * g;
+        const float mh = m1[i] / bc1;
+        const float vh = m2[i] / bc2;
+        W[i] -= step_lr * mh / (std::sqrt(vh) + eps);
+      }
+    }
+    eval_step(false, res.final_nll, res.final_anchor_kl);
+    double dsq = 0.0;
+    for (std::size_t i = 0; i < W.size(); ++i) {
+      const double d = double(W[i]) - double(W_base[i]);
+      dsq += d * d;
+    }
+    res.delta_l2 = std::sqrt(dsq);
+
+    // 5. Commit evolved sparse rows directly into live GPU weights.unembed!
+    gen_->invalidate_state();
+    es_->set_sparse_unembed_rows(skill_ids, W, s);
+    return res;
+  }
+
+  double score_nll(std::span<const std::int32_t> prompt_ids, std::span<const std::int32_t> target_ids) override {
+    if (prompt_ids.empty() || target_ids.empty()) return 0.0;
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    const int P = int(prompt_ids.size());
+    const int T_tgt = int(target_ids.size());
+    std::vector<std::int32_t> seq;
+    seq.reserve(std::size_t(P + T_tgt - 1));
+    seq.insert(seq.end(), prompt_ids.begin(), prompt_ids.end());
+    seq.insert(seq.end(), target_ids.begin(), target_ids.end() - 1);
+
+    const cudaStream_t s = gen_->runtime().stream();
+    const Dense& unembed = gen_->runtime().weights().unembed;
+    const kernels::dense::Matrix head_mat{unembed.w.data,
+                                          unembed.fp8() ? static_cast<const float*>(unembed.scale.data) : nullptr,
+                                          UNPADDED_VOCAB};
+    CUDA_CHECK(cudaMemsetAsync(nll_accum_.p, 0, sizeof(double), s));
+    gen_->prefill_with_taps(seq, [&](int chunk_start, int T, const __nv_bfloat16* taps) {
+      const int g_lo = std::max(chunk_start, P - 1);
+      const int g_hi = std::min(chunk_start + T, P + T_tgt - 1);
+      for (int g = g_lo; g < g_hi; g += kBatch) {
+        const int M = std::min(kBatch, g_hi - g);
+        const int local_start = g - chunk_start;
+        const __nv_bfloat16* src = taps + (std::size_t(local_start) * NUM_TAPS + (NUM_TAPS - 1)) * HIDDEN;
+        CUDA_CHECK(cudaMemcpy2DAsync(xf_batch_.p, std::size_t(HIDDEN) * 2, src,
+                                     std::size_t(NUM_TAPS) * HIDDEN * 2, std::size_t(HIDDEN) * 2, M,
+                                     cudaMemcpyDeviceToDevice, s));
+        kernels::dense::head(static_cast<const __nv_bfloat16*>(xf_batch_.p), M, head_mat,
+                             static_cast<float*>(logits_batch_.p), false, s);
+        CUDA_CHECK(cudaMemcpyAsync(targets_batch_.p, target_ids.data() + (g - (P - 1)),
+                                   std::size_t(M) * sizeof(std::int32_t), cudaMemcpyHostToDevice, s));
+        accum_nll_from_logits(static_cast<const float*>(logits_batch_.p),
+                              static_cast<const std::int32_t*>(targets_batch_.p), M, UNPADDED_VOCAB,
+                              static_cast<double*>(nll_accum_.p), s);
+      }
+    });
+    double total_nll = 0.0;
+    CUDA_CHECK(cudaMemcpyAsync(&total_nll, nll_accum_.p, sizeof(double), cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    return total_nll / double(T_tgt);
+  }
+
+  int set_kl_anchors(const std::vector<std::vector<std::int32_t>>& prompts) override {
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    anchor_prompts_ = prompts;
+    anchor_base_logits_.clear();
+    int total_rows = 0;
+    for (const auto& ids : anchor_prompts_) {
+      if (ids.empty()) continue;
+      std::vector<float> rows = compute_trailing_logits(ids, kAnchorRows);
+      total_rows += int(rows.size() / UNPADDED_VOCAB);
+      anchor_base_logits_.push_back(std::move(rows));
+    }
+    return total_rows;
+  }
+
+  double eval_kl_anchors() override {
+    if (anchor_prompts_.empty()) return 0.0;
+    CUDA_CHECK(cudaSetDevice(gen_->device()));
+    const cudaStream_t s = gen_->runtime().stream();
+    double kl_sum = 0.0;
+    int total_rows = 0;
+    std::size_t idx = 0;
+    for (const auto& ids : anchor_prompts_) {
+      if (ids.empty()) continue;
+      const auto& base = anchor_base_logits_[idx++];
+      const int k = int(base.size() / UNPADDED_VOCAB);
+      if (k <= 0) continue;
+      compute_trailing_logits_dev(ids, k);
+      CUDA_CHECK(cudaMemcpyAsync(base_logits_buf_.p, base.data(), base.size() * sizeof(float),
+                                 cudaMemcpyHostToDevice, s));
+      const double kl = mean_kl_from_logits(static_cast<const float*>(base_logits_buf_.p),
+                                            static_cast<const float*>(logits_batch_.p), k, UNPADDED_VOCAB, s);
+      kl_sum += kl * double(k);
+      total_rows += k;
+    }
+    return total_rows > 0 ? kl_sum / double(total_rows) : 0.0;
+  }
+
+ private:
+  static constexpr int kBatch = 8;
+  static constexpr int kAnchorRows = 4;
+
+  // Leaves trailing `k` rows of softcapped logits [k, UNPADDED_VOCAB] in logits_batch_.
+  void compute_trailing_logits_dev(const std::vector<std::int32_t>& ids, int k) {
+    const cudaStream_t s = gen_->runtime().stream();
+    const Dense& unembed = gen_->runtime().weights().unembed;
+    const kernels::dense::Matrix head_mat{unembed.w.data,
+                                          unembed.fp8() ? static_cast<const float*>(unembed.scale.data) : nullptr,
+                                          UNPADDED_VOCAB};
+    const int n = int(ids.size());
+    const int start_pos = std::max(0, n - k);
+    int written = 0;
+    gen_->prefill_with_taps(ids, [&](int chunk_start, int T, const __nv_bfloat16* taps) {
+      const int g_lo = std::max(chunk_start, start_pos);
+      const int g_hi = chunk_start + T;
+      if (g_lo >= g_hi) return;
+      const int cnt = g_hi - g_lo;
+      const int local_start = g_lo - chunk_start;
+      const __nv_bfloat16* src = taps + (std::size_t(local_start) * NUM_TAPS + (NUM_TAPS - 1)) * HIDDEN;
+      __nv_bfloat16* dst = static_cast<__nv_bfloat16*>(xf_batch_.p) + std::size_t(written) * HIDDEN;
+      CUDA_CHECK(cudaMemcpy2DAsync(dst, std::size_t(HIDDEN) * 2, src, std::size_t(NUM_TAPS) * HIDDEN * 2,
+                                   std::size_t(HIDDEN) * 2, cnt, cudaMemcpyDeviceToDevice, s));
+      written += cnt;
+    });
+    kernels::dense::head(static_cast<const __nv_bfloat16*>(xf_batch_.p), written, head_mat,
+                         static_cast<float*>(logits_batch_.p), false, s);
+  }
+
+  std::vector<float> compute_trailing_logits(const std::vector<std::int32_t>& ids, int max_k) {
+    const int k = std::min(max_k, int(ids.size()));
+    compute_trailing_logits_dev(ids, k);
+    std::vector<float> host(std::size_t(k) * UNPADDED_VOCAB);
+    CUDA_CHECK(cudaMemcpyAsync(host.data(), logits_batch_.p, host.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                               gen_->runtime().stream()));
+    CUDA_CHECK(cudaStreamSynchronize(gen_->runtime().stream()));
+    return host;
+  }
+
+  std::unique_ptr<EngineGenerator> gen_;
+  std::unique_ptr<EsEngine> es_;
+  DeviceBuffer xf_batch_, logits_batch_, base_logits_buf_, targets_batch_, nll_accum_;
+  std::vector<std::vector<std::int32_t>> anchor_prompts_;
+  std::vector<std::vector<float>> anchor_base_logits_;
+};
+
 }  // namespace
 
 std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
@@ -542,6 +1051,11 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
 
 std::unique_ptr<Generator> make_generator(const RuntimeOptions& options, Weights weights, Ablation ablation) {
   return std::make_unique<EngineGenerator>(options, std::move(weights), std::move(ablation));
+}
+
+std::unique_ptr<EsSession> make_es_session(const RuntimeOptions& options, EsTargetMask targets, EsMode mode,
+                                           int eggroll_rank) {
+  return std::make_unique<EsSessionImpl>(options, targets, mode, eggroll_rank);
 }
 
 }  // namespace ingine::model

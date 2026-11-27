@@ -85,6 +85,7 @@ struct GenerateStats {
 
 struct RuntimeOptions {
   std::filesystem::path model_dir, ablation;  // empty ablation: original model
+  std::filesystem::path es_weights;           // optional ES evolved weights overlay (.safetensors)
   int max_ctx = 65536;
   // Tokens per prefill chunk. 3072 (the largest the sliding attention takes) reads a long prompt 6-10% faster
   // than 2048 for 0.38 GB more scratch; 1024 saves ~0.75 GB of primary GPU scratch.
@@ -103,6 +104,8 @@ struct RuntimeOptions {
   int park_mb = -1;
   // Image input: load the vision tower (636 MB of the checkpoint, resident) and accept prompts with images.
   bool vision = false;
+  // Opt-in AF_UNIX SOCK_DGRAM socket path to stream 4-depth residual taps (bf16 [4, H]) per step; empty = off.
+  std::string tap_socket;
 };
 
 class Generator {

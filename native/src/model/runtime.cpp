@@ -5,6 +5,7 @@
 
 #include "core/device.h"
 #include "kernels/sidecar/sidecar.h"
+#include "model/es_engine.h"
 
 #include <algorithm>
 #include <array>
@@ -67,6 +68,7 @@ Runtime::Runtime(const RuntimeOptions& options) : options_(options) {
   if (options.kv_sidecar) kernels::sidecar::select_primary_device();
   CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
   weights_ = load_weights(options.model_dir, options.dense_fp8, stream_, options.embed_cpu, options.experts_fp4);
+  if (!options.es_weights.empty()) apply_es_weights(weights_, options.es_weights, stream_);
   ablation_ = load_ablation(options.ablation);
   init();
 }

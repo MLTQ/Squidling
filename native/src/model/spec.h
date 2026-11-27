@@ -18,6 +18,7 @@
 #include "kernels/head/head.h"
 #include "model/drafter.h"
 #include "model/runtime.h"
+#include "model/tap_stream.h"
 
 #include "ingine/generator.h"
 
@@ -49,7 +50,7 @@ class SpecLoop {
   void generate(std::int32_t token, int max_new_tokens, const Sampling& sampling, kernels::head::SamplerRng& rng,
                 std::span<const std::int32_t> stop_ids,
                 const std::function<bool(std::span<const std::int32_t>)>& on_tokens, GenerateStats& stats,
-                std::vector<std::int32_t>& tokens_in_state);
+                std::vector<std::int32_t>& tokens_in_state, TapStreamer* tap_streamer = nullptr);
 
  private:
   // The accept graph (width_select -> switch { accept + rollback + publish }) for this sampling setup.

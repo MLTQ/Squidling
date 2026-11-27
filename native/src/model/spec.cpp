@@ -118,7 +118,7 @@ void SpecLoop::prepare_accept(const Sampling& sampling) {
 void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& sampling, kh::SamplerRng& rng,
                         std::span<const std::int32_t> stop_ids,
                         const std::function<bool(std::span<const std::int32_t>)>& on_tokens, GenerateStats& stats,
-                        std::vector<std::int32_t>& tokens_in_state) {
+                        std::vector<std::int32_t>& tokens_in_state, TapStreamer* tap_streamer) {
   const cudaStream_t stream = rt_.stream();
   int P = int(tokens_in_state.size());  // position of the anchor (sampled, not yet processed)
   if (drafter_.length() != P) throw std::logic_error("SpecLoop: drafter context does not match the state");
@@ -202,6 +202,11 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
     std::memcpy(&r, record, sizeof r);
     const int acc = r.accepted;
     const int commit = acc + 1;
+    if (tap_streamer) {
+      const std::int32_t last_tok = acc == 0 ? anchor : r.drafts[acc - 1];
+      tap_streamer->emit_device(rt_.buffers(r.m).taps.data, acc, nullptr, TapPhase::Decode, last_tok, P + acc,
+                                static_cast<std::uint16_t>(acc), static_cast<std::uint16_t>(r.m));
+    }
     round_P = P;
     round_m = r.m;
     round_acc = acc;

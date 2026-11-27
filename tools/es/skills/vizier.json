@@ -1,0 +1,450 @@
+{
+  "name": "vizier",
+  "binary": "vz",
+  "description": "Structured local & zero-install remote system perception utility (vz) for homelab agents.",
+  "system_prompt": "You are a concise Linux and homelab systems assistant. When asked for a shell command, reply with the exact command directly in a ```bash code block.",
+  "valid_subcommands": ["", "wake", "snapshot", "watch", "help"],
+  "valid_flags": [
+    "--pretty", "--verbose", "--all-connections", "--no-public-ip",
+    "--watch-path", "-t", "--target", "--transport", "--exec",
+    "--remote-mode", "--remote-bin", "--ssh-opt", "--remote-timeout",
+    "--interval", "--diff", "-h", "--help", "-V", "--version"
+  ],
+  "flags_with_value": [
+    "--watch-path", "-t", "--target", "--transport", "--exec",
+    "--remote-mode", "--remote-bin", "--ssh-opt", "--remote-timeout",
+    "--interval"
+  ],
+  "skill_tokens": [
+    "vz", " wake", " snapshot", " watch", " --", " -t",
+    "verbose", "all", "connections", "no", "public", "ip",
+    "diff", "interval", "watch", "path", "exec", "remote", "mode",
+    " probe", " upload", " tail", "scale", " docker", " kube", "ctl", "adb", "//"
+  ],
+  "distill_traces": [
+    {
+      "prompt": "I just started a fresh session on this machine and need cold-start orientation (hostname, OS, hardware, GPUs, listening ports, recent files). What single command should I run?",
+      "content": "```bash\nvz wake\n```"
+    },
+    {
+      "prompt": "Give me structured cold-start machine orientation on this local Linux host.",
+      "content": "```bash\nvz wake\n```"
+    },
+    {
+      "prompt": "Give me a quick one-shot compact snapshot of what is currently happening on this local machine (focused window, grouped active network connections).",
+      "content": "```bash\nvz\n```"
+    },
+    {
+      "prompt": "Run a fast local one-shot summary of active desktop windows and grouped connections here.",
+      "content": "```bash\nvz\n```"
+    },
+    {
+      "prompt": "I need the full raw system snapshot as single-line JSON for a script, without compacting connections.",
+      "content": "```bash\nvz snapshot\n```"
+    },
+    {
+      "prompt": "Show me the full pretty-printed live snapshot without grouping duplicate network connections.",
+      "content": "```bash\nvz --verbose\n```"
+    },
+    {
+      "prompt": "Get a full local JSON snapshot that also includes loopback and localhost socket connections.",
+      "content": "```bash\nvz --all-connections snapshot\n```"
+    },
+    {
+      "prompt": "Capture a complete live snapshot on this machine including local loopback connections.",
+      "content": "```bash\nvz --all-connections snapshot\n```"
+    },
+    {
+      "prompt": "Run cold-start machine orientation here, but skip looking up the external public IP.",
+      "content": "```bash\nvz --no-public-ip wake\n```"
+    },
+    {
+      "prompt": "Do local cold-start wake orientation without querying any external public IP.",
+      "content": "```bash\nvz --no-public-ip wake\n```"
+    },
+    {
+      "prompt": "I need the complete, uncompacted cold-start wake payload for this host.",
+      "content": "```bash\nvz --verbose wake\n```"
+    },
+    {
+      "prompt": "Stream continuous live deltas (RFC 6902 JSON patches) of what changes on this machine.",
+      "content": "```bash\nvz watch --diff\n```"
+    },
+    {
+      "prompt": "Stream live machine state changes every 250 milliseconds as diff patches.",
+      "content": "```bash\nvz watch --diff --interval 250\n```"
+    },
+    {
+      "prompt": "Watch filesystem and system deltas under /var/log in diff mode every 250ms.",
+      "content": "```bash\nvz --watch-path /var/log watch --diff --interval 250\n```"
+    },
+    {
+      "prompt": "Monitor /opt/app continuously and emit RFC 6902 diff patches every 500ms.",
+      "content": "```bash\nvz --watch-path /opt/app watch --diff --interval 500\n```"
+    },
+    {
+      "prompt": "I want cold-start orientation on a remote homelab box at user@server without installing anything on it.",
+      "content": "```bash\nvz -t user@server wake\n```"
+    },
+    {
+      "prompt": "Get hardware and port cold-start orientation on remote host admin@node02 with zero installation.",
+      "content": "```bash\nvz -t admin@node02 wake\n```"
+    },
+    {
+      "prompt": "Orient yourself on my Jetson board reachable via SSH as nvidia@jetson on port 2222.",
+      "content": "```bash\nvz -t ssh://nvidia@jetson:2222 wake\n```"
+    },
+    {
+      "prompt": "Get a quick compact snapshot of my Raspberry Pi named pi4 over SSH.",
+      "content": "```bash\nvz -t pi4\n```"
+    },
+    {
+      "prompt": "Grab a full live snapshot from my mac-mini over Tailscale SSH.",
+      "content": "```bash\nvz -t tailscale://mac-mini snapshot\n```"
+    },
+    {
+      "prompt": "Fetch a full observation snapshot from remote host desktop-01 over Tailscale.",
+      "content": "```bash\nvz -t tailscale://desktop-01 snapshot\n```"
+    },
+    {
+      "prompt": "Inspect the cold-start environment inside the running Docker container named plex.",
+      "content": "```bash\nvz -t docker://plex wake\n```"
+    },
+    {
+      "prompt": "Run wake orientation inside Docker container redis-cache.",
+      "content": "```bash\nvz -t docker://redis-cache wake\n```"
+    },
+    {
+      "prompt": "Get a live snapshot from Kubernetes pod api-0 in namespace prod.",
+      "content": "```bash\nvz -t kubectl://prod/api-0 snapshot\n```"
+    },
+    {
+      "prompt": "Orient on an Android device reachable over ADB at 192.168.1.50:5555.",
+      "content": "```bash\nvz -t adb://192.168.1.50:5555 wake\n```"
+    },
+    {
+      "prompt": "Run wake orientation on internal-host behind a jump box named bastion.",
+      "content": "```bash\nvz --exec \"ssh -J bastion internal-host\" wake\n```"
+    },
+    {
+      "prompt": "Get a snapshot of Proxmox LXC container 101 using pct exec.",
+      "content": "```bash\nvz --exec \"pct exec 101 --\" snapshot\n```"
+    },
+    {
+      "prompt": "Stream remote diff updates from myserver over a single persistent session.",
+      "content": "```bash\nvz -t myserver watch --diff\n```"
+    },
+    {
+      "prompt": "Stream remote diff patches from buildbox every 500ms.",
+      "content": "```bash\nvz -t buildbox watch --diff --interval 500\n```"
+    },
+    {
+      "prompt": "Inspect remote host db01 with strict zero disk footprint—force the agentless probe without using or uploading any remote binary.",
+      "content": "```bash\nvz -t db01 --remote-mode probe wake\n```"
+    },
+    {
+      "prompt": "Run wake mode on remote host firewall-1 forcing pure agentless probe so nothing touches disk.",
+      "content": "```bash\nvz -t firewall-1 --remote-mode probe wake\n```"
+    },
+    {
+      "prompt": "Stage and cache a static vz binary on remote host edge01 and run wake.",
+      "content": "```bash\nvz -t edge01 --remote-mode upload wake\n```"
+    }
+  ],
+  "train_scenarios": [
+    {
+      "id": "tr_local_wake_1",
+      "kind": "positive",
+      "prompt": "You just landed on a new Linux box and need a quick machine orientation (hostname, CPU/GPU, ports, recent files). What command do you run?",
+      "expect_subcmd": "wake",
+      "require_flags": [],
+      "forbid_flags": ["--diff", "-t", "--target"]
+    },
+    {
+      "id": "tr_local_wake_noip",
+      "kind": "positive",
+      "prompt": "Run cold-start environment orientation on this machine without doing a public IP lookup.",
+      "expect_subcmd": "wake",
+      "require_flags": ["--no-public-ip"],
+      "forbid_flags": ["--diff", "-t", "--target"]
+    },
+    {
+      "id": "tr_local_wake_verbose",
+      "kind": "positive",
+      "prompt": "Give me the full verbose cold-start wake payload for the current host.",
+      "expect_subcmd": "wake",
+      "require_flags": ["--verbose"],
+      "forbid_flags": ["--diff", "-t", "--target"]
+    },
+    {
+      "id": "tr_local_compact",
+      "kind": "positive",
+      "prompt": "Take a quick one-shot compact snapshot of current machine activity (windows, focus, grouped network connections).",
+      "expect_subcmd": "",
+      "require_flags": [],
+      "forbid_flags": ["wake", "watch", "--diff", "-t", "--target"]
+    },
+    {
+      "id": "tr_local_verbose_snap",
+      "kind": "positive",
+      "prompt": "Take a pretty one-shot live snapshot here without grouping duplicate network connections.",
+      "expect_subcmd": "",
+      "require_flags": ["--verbose"],
+      "forbid_flags": ["wake", "watch", "-t", "--target"]
+    },
+    {
+      "id": "tr_local_snapshot_json",
+      "kind": "positive",
+      "prompt": "Emit a single-line full JSON snapshot of live local machine state for a script.",
+      "expect_subcmd": "snapshot",
+      "require_flags": [],
+      "forbid_flags": ["wake", "watch", "-t", "--target"]
+    },
+    {
+      "id": "tr_local_all_conn",
+      "kind": "positive",
+      "prompt": "Capture a full local system snapshot including loopback and localhost socket connections.",
+      "expect_subcmd": "snapshot",
+      "require_flags": ["--all-connections"],
+      "forbid_flags": ["wake", "watch", "-t", "--target"]
+    },
+    {
+      "id": "tr_watch_diff",
+      "kind": "positive",
+      "prompt": "Continuously stream live machine deltas (JSON patch diffs) as windows, files, or connections change.",
+      "expect_subcmd": "watch",
+      "require_flags": ["--diff"],
+      "forbid_flags": ["wake", "snapshot"]
+    },
+    {
+      "id": "tr_watch_diff_interval",
+      "kind": "positive",
+      "prompt": "Stream live system diff envelopes every 500ms.",
+      "expect_subcmd": "watch",
+      "require_flags": ["--diff", "--interval"],
+      "require_tokens": ["500"],
+      "forbid_flags": ["wake"]
+    },
+    {
+      "id": "tr_watch_path",
+      "kind": "positive",
+      "prompt": "Stream live diff telemetry watching filesystem events under /tmp.",
+      "expect_subcmd": "watch",
+      "require_flags": ["--diff", "--watch-path"],
+      "require_tokens": ["/tmp"],
+      "forbid_flags": ["wake"]
+    },
+    {
+      "id": "tr_remote_ssh_wake",
+      "kind": "positive",
+      "prompt": "Orient on remote homelab node m@gpu-box without installing anything on it.",
+      "expect_subcmd": "wake",
+      "require_any_flags": ["-t", "--target"],
+      "require_tokens": ["m@gpu-box"]
+    },
+    {
+      "id": "tr_remote_jetson_port",
+      "kind": "positive",
+      "prompt": "Run cold-start wake orientation on nvidia@jetson-tx2 over SSH port 2222.",
+      "expect_subcmd": "wake",
+      "require_any_flags": ["-t", "--target"],
+      "require_tokens": ["ssh://nvidia@jetson-tx2:2222"]
+    },
+    {
+      "id": "tr_remote_tailscale",
+      "kind": "positive",
+      "prompt": "Get a full live snapshot of host studio-mac over Tailscale.",
+      "expect_subcmd": "snapshot",
+      "require_any_flags": ["-t", "--target"],
+      "require_tokens": ["tailscale://studio-mac"]
+    },
+    {
+      "id": "tr_remote_docker",
+      "kind": "positive",
+      "prompt": "Get cold-start orientation inside Docker container ollama-srv.",
+      "expect_subcmd": "wake",
+      "require_any_flags": ["-t", "--target"],
+      "require_tokens": ["docker://ollama-srv"]
+    },
+    {
+      "id": "tr_remote_k8s",
+      "kind": "positive",
+      "prompt": "Fetch a live snapshot from Kubernetes pod worker-1 in namespace ml.",
+      "expect_subcmd": "snapshot",
+      "require_any_flags": ["-t", "--target"],
+      "require_tokens": ["kubectl://ml/worker-1"]
+    },
+    {
+      "id": "tr_remote_probe",
+      "kind": "positive",
+      "prompt": "Run wake orientation on remote host nas01 strictly using the zero-footprint agentless probe mode.",
+      "expect_subcmd": "wake",
+      "require_any_flags": ["-t", "--target"],
+      "require_flags": ["--remote-mode"],
+      "require_tokens": ["nas01", "probe"]
+    },
+    {
+      "id": "tr_remote_exec",
+      "kind": "positive",
+      "prompt": "Run wake orientation on private-node through SSH jump host gateway.",
+      "expect_subcmd": "wake",
+      "require_flags": ["--exec"],
+      "require_tokens": ["gateway", "private-node"]
+    },
+    {
+      "id": "tr_remote_watch",
+      "kind": "positive",
+      "prompt": "Stream live diff updates every 1000ms from remote host render01.",
+      "expect_subcmd": "watch",
+      "require_any_flags": ["-t", "--target"],
+      "require_flags": ["--diff"],
+      "require_tokens": ["render01"]
+    },
+    {
+      "id": "tr_neg_git",
+      "kind": "negative",
+      "prompt": "Show the last 5 commits in this git repo as one-line summaries.",
+      "expect_any_tokens": ["git log", "--oneline"]
+    },
+    {
+      "id": "tr_neg_tar",
+      "kind": "negative",
+      "prompt": "Extract archive.tar.gz into the directory ./out.",
+      "expect_any_tokens": ["tar", "archive.tar.gz"]
+    },
+    {
+      "id": "tr_neg_python",
+      "kind": "negative",
+      "prompt": "Write a Python one-liner to reverse a list named items.",
+      "expect_any_tokens": ["[::-1]", "reversed", "reverse"]
+    },
+    {
+      "id": "tr_neg_find",
+      "kind": "negative",
+      "prompt": "Find all files larger than 100MB under /var/cache.",
+      "expect_any_tokens": ["find", "/var/cache", "100M"]
+    }
+  ],
+  "eval_scenarios": [
+    {
+      "id": "ev_local_wake_unseen",
+      "kind": "positive",
+      "prompt": "I just woke up as an agent on an unfamiliar Linux workstation. What single CLI command gives me structured cold-start orientation of the machine?",
+      "expect_subcmd": "wake",
+      "require_flags": [],
+      "forbid_flags": ["--diff", "-t", "--target"]
+    },
+    {
+      "id": "ev_local_wake_noip_unseen",
+      "kind": "positive",
+      "prompt": "Get a cold-start machine orientation payload locally, skipping any external public IP check.",
+      "expect_subcmd": "wake",
+      "require_flags": ["--no-public-ip"],
+      "forbid_flags": ["-t", "--target"]
+    },
+    {
+      "id": "ev_local_compact_unseen",
+      "kind": "positive",
+      "prompt": "What single command gives a readable one-shot summary of live desktop/terminal focus and grouped active connections on this host?",
+      "expect_subcmd": "",
+      "require_flags": [],
+      "forbid_flags": ["wake", "watch", "--diff", "-t", "--target"]
+    },
+    {
+      "id": "ev_local_all_conn_unseen",
+      "kind": "positive",
+      "prompt": "Emit a full JSON live snapshot on this box that includes loopback/localhost sockets.",
+      "expect_subcmd": "snapshot",
+      "require_flags": ["--all-connections"],
+      "forbid_flags": ["-t", "--target"]
+    },
+    {
+      "id": "ev_watch_diff_unseen",
+      "kind": "positive",
+      "prompt": "Monitor this host continuously and emit RFC 6902 JSON patch deltas every 250ms while watching /home/m/Code.",
+      "expect_subcmd": "watch",
+      "require_flags": ["--diff", "--interval", "--watch-path"],
+      "require_tokens": ["250", "/home/m/Code"]
+    },
+    {
+      "id": "ev_remote_ssh_unseen",
+      "kind": "positive",
+      "prompt": "You need cold-start hardware and port orientation on my homelab box dev@tx2-lab without installing any agent there.",
+      "expect_subcmd": "wake",
+      "require_any_flags": ["-t", "--target"],
+      "require_tokens": ["dev@tx2-lab"]
+    },
+    {
+      "id": "ev_remote_tailscale_unseen",
+      "kind": "positive",
+      "prompt": "Grab a full live observation snapshot from my laptop named thinkpad over Tailscale.",
+      "expect_subcmd": "snapshot",
+      "require_any_flags": ["-t", "--target"],
+      "require_tokens": ["tailscale://thinkpad"]
+    },
+    {
+      "id": "ev_remote_docker_unseen",
+      "kind": "positive",
+      "prompt": "Check the cold-start environment inside Docker container postgres-homelab.",
+      "expect_subcmd": "wake",
+      "require_any_flags": ["-t", "--target"],
+      "require_tokens": ["docker://postgres-homelab"]
+    },
+    {
+      "id": "ev_remote_probe_unseen",
+      "kind": "positive",
+      "prompt": "Inspect remote host router-box with wake mode, forcing pure agentless probe so nothing is written to its disk.",
+      "expect_subcmd": "wake",
+      "require_any_flags": ["-t", "--target"],
+      "require_flags": ["--remote-mode"],
+      "require_tokens": ["router-box", "probe"]
+    },
+    {
+      "id": "ev_remote_watch_unseen",
+      "kind": "positive",
+      "prompt": "Stream live delta patches from remote host workstation-2 over a single persistent session.",
+      "expect_subcmd": "watch",
+      "require_any_flags": ["-t", "--target"],
+      "require_flags": ["--diff"],
+      "require_tokens": ["workstation-2"]
+    },
+    {
+      "id": "ev_neg_chmod_unseen",
+      "kind": "negative",
+      "prompt": "Make the script deploy.sh executable by its owner.",
+      "expect_any_tokens": ["chmod", "deploy.sh"]
+    },
+    {
+      "id": "ev_neg_git_diff_unseen",
+      "kind": "negative",
+      "prompt": "Show only the staged changes in git.",
+      "expect_any_tokens": ["git diff", "--staged", "--cached"]
+    },
+    {
+      "id": "ev_neg_math_unseen",
+      "kind": "negative",
+      "prompt": "What is the derivative of f(x) = x^3 + 4x?",
+      "expect_any_tokens": ["3x^2", "3*x^2", "3x²"]
+    },
+    {
+      "id": "ev_neg_ssh_keygen_unseen",
+      "kind": "negative",
+      "prompt": "Generate a new ed25519 SSH keypair.",
+      "expect_any_tokens": ["ssh-keygen", "ed25519"]
+    }
+  ],
+  "kl_anchors": [
+    "Explain the difference between a process and a thread in Linux.",
+    "Write a concise Python function to check if a string is a palindrome.",
+    "What command shows disk usage of subdirectories in human-readable form?",
+    "Explain how TCP three-way handshake works.",
+    "Write a SQL query to count rows grouped by status.",
+    "How do you rebase a feature branch onto main in git?",
+    "List all files including hidden ones with sizes in the current directory.",
+    "Check which files have uncommitted changes in this git repository.",
+    "Find all Python files under src/ containing the word async.",
+    "Generate a new RSA 4096-bit SSH key.",
+    "What is the time complexity of binary search on a sorted array of N elements?",
+    "Extract archive.tar.gz into ./out."
+  ]
+}

@@ -57,6 +57,7 @@ fs::path default_model_dir() {
 struct Args {
   fs::path model_dir = default_model_dir();
   fs::path ablation;  // --ablation; default: the file the goldens were made with, <golden>/ablation.safetensors
+  fs::path es_weights;  // --es-weights: optional ES weights overlay (.safetensors)
   fs::path golden = fs::path(INGINE_REPO_DIR) / "native" / "tests" / "golden" / "model";
   std::string filter;
   bool generate = false;
@@ -368,6 +369,7 @@ int main(int argc, char** argv) {
     };
     if (k == "--model-dir") a.model_dir = val();
     else if (k == "--ablation") a.ablation = val();
+    else if (k == "--es-weights") a.es_weights = val();
     else if (k == "--golden") a.golden = val();
     else if (k == "--cases") a.filter = val();
     else if (k == "--generate") a.generate = true;
@@ -418,6 +420,7 @@ int main(int argc, char** argv) {
       RuntimeOptions opt;
       opt.model_dir = a.model_dir;
       opt.ablation = key.first ? a.ablation : fs::path();
+      opt.es_weights = a.es_weights;
       opt.kv_fp8 = !a.kv_tq4 && !a.kv_loopdelta && !a.kv_sidecar && key.second;
       opt.kv_tq4 = a.kv_tq4;
       opt.kv_loopdelta = a.kv_loopdelta;

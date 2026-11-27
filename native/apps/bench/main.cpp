@@ -137,7 +137,8 @@ std::string default_model_dir() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir = default_model_dir(), backend = "fast", ablation, effort = "low", forced, forced_trace;
+  std::string model_dir = default_model_dir(), backend = "fast", ablation, es_weights, effort = "low", forced,
+              forced_trace;
   int max_ctx = 32768, prefill_chunk = 3072, draft_ctx = 65536, experts_fp4 = 0, tokens = 512, runs = 3,
       long_prompt = 0, needle_tokens = 0, forced_items = 0, forced_skip = 0, forced_free = -1;
   bool dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, embed_cpu = false,
@@ -149,6 +150,7 @@ int main(int argc, char** argv) {
   ap.option("--model-dir", "", "", &model_dir);
   ap.option("--backend", "{fast}", "", &backend, {"fast"});
   ap.option("--ablation", "", "", &ablation);
+  ap.option("--es-weights", "", "evolved ES weights overlay (.safetensors)", &es_weights);
   ap.option("--max-ctx", "", "", &max_ctx);
   ap.option("--tokens", "", "", &tokens);
   ap.option("--runs", "", "", &runs);
@@ -186,6 +188,7 @@ int main(int argc, char** argv) {
     ingine::model::RuntimeOptions options;
     options.model_dir = model_dir;
     options.ablation = ablation;
+    options.es_weights = es_weights;
     options.max_ctx = max_ctx;
     options.prefill_chunk = prefill_chunk;
     options.draft_ctx = draft_ctx;

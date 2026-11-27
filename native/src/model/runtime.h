@@ -107,6 +107,7 @@ class Runtime {
   const RuntimeOptions& options() const { return options_; }
   cudaStream_t stream() const { return stream_; }
   const Weights& weights() const { return weights_; }
+  Weights& mutable_weights() { return weights_; }
   const Ablation& ablation() const { return ablation_; }
   State& state() { return state_; }
   const State& state() const { return state_; }

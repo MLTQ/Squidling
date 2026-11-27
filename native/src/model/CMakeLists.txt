@@ -4,7 +4,9 @@ add_library(ingine_model STATIC
   decoder.cpp
   runtime.cpp
   generator.cpp
+  tap_stream.cpp
   model_kernels.cu
+  es_engine.cu
 )
 # prefill (package Prefill) and the speculative loop (package Spec)
 foreach(src prefill.cpp drafter.cpp spec.cpp)
