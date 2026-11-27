@@ -13,6 +13,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QUrl>
 
 #include <algorithm>
@@ -47,8 +48,64 @@ Backend::Backend(QObject *parent) : QObject(parent) {
         emit processChanged();
         emit healthChanged();
         emit statusChanged();
+        if (m_discoverWaitStop) {
+            m_discoverWaitStop = false;
+            launchDiscoverProcess();
+            return;
+        }
         if (m_restartPending) {
             m_restartPending = false;
+            startEngine();
+        }
+    });
+
+    m_discoverProc.setProcessChannelMode(QProcess::MergedChannels);
+    connect(&m_discoverProc, &QProcess::readyReadStandardOutput, this, [this] {
+        const QString chunk = QString::fromUtf8(m_discoverProc.readAllStandardOutput());
+        for (const QString &raw : chunk.split('\n', Qt::SkipEmptyParts)) {
+            const QString line = raw.trimmed();
+            if (line.isEmpty())
+                continue;
+            appendLog("[affect] " + line);
+            if (line.contains("out of memory", Qt::CaseInsensitive) ||
+                line.contains("cudaErrorMemoryAllocation", Qt::CaseInsensitive)) {
+                m_discoverOomSeen = true;
+            }
+            if (line.startsWith("[affect_lab]") || line.contains("LOPO") || line.contains("drafting")) {
+                m_discoverStatus = line;
+                emit discoverChanged();
+            }
+        }
+    });
+    connect(&m_discoverProc, &QProcess::finished, this, [this](int code, QProcess::ExitStatus st) {
+        const bool ok = (code == 0 && st == QProcess::NormalExit);
+        m_discovering = false;
+        m_discoverError = !ok;
+        if (ok) {
+            refreshAssets();
+            if (!m_discoverStatus.contains("LOPO"))
+                m_discoverStatus = QString("Calibrated '%1' -> steering/%2.safetensors").arg(m_discoverPendingLabel, m_discoverSlug);
+            emit affectDiscovered(m_discoverSlug);
+        } else if (m_discoverOomSeen) {
+            m_discoverStatus = "CUDA OOM — stop external ingine-serve to free GPU VRAM, then retry.";
+        } else if (m_discoverStatus.isEmpty() || !m_discoverStatus.startsWith("Aborted")) {
+            m_discoverStatus = QString("Discovery failed (exit %1) — check Daemon Logs tab.").arg(code);
+        }
+        emit discoverChanged();
+        if (m_discoverResumeEngine) {
+            m_discoverResumeEngine = false;
+            startEngine();
+        }
+    });
+    connect(&m_discoverProc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        if (!m_discovering)
+            return;
+        m_discovering = false;
+        m_discoverError = true;
+        m_discoverStatus = "Failed to launch python3 tools/es/affect_lab.py";
+        emit discoverChanged();
+        if (m_discoverResumeEngine) {
+            m_discoverResumeEngine = false;
             startEngine();
         }
     });
@@ -96,6 +153,13 @@ Backend::Backend(QObject *parent) : QObject(parent) {
 }
 
 Backend::~Backend() {
+    if (m_discoverProc.state() != QProcess::NotRunning) {
+        m_discoverProc.terminate();
+        if (!m_discoverProc.waitForFinished(2000)) {
+            m_discoverProc.kill();
+            m_discoverProc.waitForFinished(1000);
+        }
+    }
     if (m_proc.state() != QProcess::NotRunning) {
         m_proc.terminate();
         if (!m_proc.waitForFinished(3000)) {
@@ -720,4 +784,137 @@ void Backend::runNextProbeStep() {
             runNextProbeStep();
         });
     });
+}
+
+// Mechanistic GPU discovery of custom affect / concept neurons via tools/es/affect_lab.py
+void Backend::discoverAffect(const QString &label, const QString &description) {
+    const QString lbl = label.trimmed();
+    if (lbl.isEmpty() || m_discovering)
+        return;
+
+    QString slug = lbl.toLower();
+    slug.replace(QRegularExpression("[^a-z0-9]+"), "_");
+    while (slug.startsWith('_')) slug.remove(0, 1);
+    while (slug.endsWith('_')) slug.chop(1);
+    if (slug.size() > 28) slug.truncate(28);
+    if (slug.isEmpty()) slug = "custom_concept";
+
+    m_discoverPendingLabel = lbl;
+    m_discoverPendingDesc = description.trimmed();
+    m_discoverSlug = slug;
+    m_discovering = true;
+    m_discoverError = false;
+    m_discoverOomSeen = false;
+
+    if (running()) {
+        m_discoverWaitStop = true;
+        m_discoverResumeEngine = true;
+        m_discoverStatus = QString("Pausing ingine-serve to free GPU VRAM for '%1'...").arg(lbl);
+        emit discoverChanged();
+        stopEngine();
+        return;
+    }
+
+    m_discoverWaitStop = false;
+    m_discoverResumeEngine = false;
+    launchDiscoverProcess();
+}
+
+void Backend::launchDiscoverProcess() {
+    const QString script = resolvePath("tools/es/affect_lab.py");
+    if (!QFileInfo::exists(script)) {
+        m_discovering = false;
+        m_discoverError = true;
+        m_discoverStatus = "Missing script: " + script;
+        emit discoverChanged();
+        return;
+    }
+
+    QStringList args;
+    args << script
+         << "--custom-label" << m_discoverPendingLabel
+         << "--loop-passes" << QString::number(m_loopPasses)
+         << "--cuda-visible-devices" << (m_cudaDevices.trimmed().isEmpty() ? QString("1") : m_cudaDevices.trimmed());
+    if (!m_discoverPendingDesc.isEmpty())
+        args << "--custom-description" << m_discoverPendingDesc;
+    if (!m_esWeights.isEmpty())
+        args << "--es-weights" << resolvePath(m_esWeights);
+
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    env.insert("PYTHONUNBUFFERED", "1");
+
+    m_discoverProc.setWorkingDirectory(m_repoDir);
+    m_discoverProc.setProcessEnvironment(env);
+    m_discoverStatus = QString("Scanning neurons for '%1' (%2P)...").arg(m_discoverPendingLabel).arg(m_loopPasses);
+    emit discoverChanged();
+    appendLog(QString("[affect] discovering '%1' (slug=%2, %3P)...").arg(m_discoverPendingLabel, m_discoverSlug).arg(m_loopPasses));
+    m_discoverProc.start("python3", args);
+}
+
+void Backend::cancelDiscover() {
+    if (!m_discovering)
+        return;
+    m_discoverWaitStop = false;
+    m_discoverStatus = "Aborted discovery.";
+    m_discoverError = false;
+    if (m_discoverProc.state() != QProcess::NotRunning) {
+        m_discoverProc.terminate();
+        QTimer::singleShot(2500, this, [this] {
+            if (m_discoverProc.state() != QProcess::NotRunning)
+                m_discoverProc.kill();
+        });
+    } else {
+        m_discovering = false;
+        emit discoverChanged();
+        if (m_discoverResumeEngine) {
+            m_discoverResumeEngine = false;
+            startEngine();
+        }
+    }
+}
+
+void Backend::clearDiscoverStatus() {
+    if (m_discovering)
+        return;
+    m_discoverStatus.clear();
+    m_discoverError = false;
+    emit discoverChanged();
+}
+
+void Backend::deleteAffect(const QString &slug) {
+    if (slug.isEmpty() || slug.contains('/') || slug.contains('\\') || slug.contains(".."))
+        return;
+    const QString steerRoot = QDir(m_repoDir + "/steering").canonicalPath();
+    if (steerRoot.isEmpty())
+        return;
+
+    auto safeRemove = [&](const QString &path) {
+        if (path.isEmpty() || !QFileInfo::exists(path))
+            return;
+        const QString canon = QFileInfo(path).canonicalFilePath();
+        if (canon.startsWith(steerRoot + "/"))
+            QFile::remove(canon);
+    };
+
+    QString sfPath;
+    for (const QVariant &v : m_affects) {
+        const QVariantMap m = v.toMap();
+        if (m.value("slug").toString() == slug) {
+            sfPath = m.value("path").toString();
+            break;
+        }
+    }
+    safeRemove(sfPath);
+    safeRemove(steerRoot + "/" + slug + ".safetensors");
+    safeRemove(steerRoot + "/" + slug + ".json");
+
+    const bool wasActive = m_strengths.remove(slug) > 0;
+    refreshAssets();
+    emit steeringChanged();
+    if (wasActive) {
+        m_steerDebounce.stop();
+        pushSteeringNow();
+    }
+    appendLog(QString("[affect] deleted steering/%1.{json,safetensors}").arg(slug));
 }

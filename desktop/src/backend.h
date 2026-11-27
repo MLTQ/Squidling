@@ -60,6 +60,11 @@ class Backend : public QObject {
     Q_PROPERTY(QString probeNeutral READ probeNeutral NOTIFY probeChanged)
     Q_PROPERTY(QString probeMore READ probeMore NOTIFY probeChanged)
 
+    // Custom affect neuron discovery
+    Q_PROPERTY(bool discovering READ discovering NOTIFY discoverChanged)
+    Q_PROPERTY(bool discoverError READ discoverError NOTIFY discoverChanged)
+    Q_PROPERTY(QString discoverStatus READ discoverStatus NOTIFY discoverChanged)
+
 public:
     explicit Backend(QObject *parent = nullptr);
     ~Backend() override;
@@ -124,6 +129,10 @@ public:
     QString probeNeutral() const { return m_probeNeutral; }
     QString probeMore() const { return m_probeMore; }
 
+    bool discovering() const { return m_discovering; }
+    bool discoverError() const { return m_discoverError; }
+    QString discoverStatus() const { return m_discoverStatus; }
+
     Q_INVOKABLE void applyPreset(const QString &id);
     Q_INVOKABLE void toggleEngine();
     Q_INVOKABLE void startEngine();
@@ -136,6 +145,10 @@ public:
     Q_INVOKABLE void setAffectStrength(const QString &slug, double value);
     Q_INVOKABLE void resetAffects();
     Q_INVOKABLE void runProbe(const QString &slug, const QString &prompt);
+    Q_INVOKABLE void discoverAffect(const QString &label, const QString &description);
+    Q_INVOKABLE void cancelDiscover();
+    Q_INVOKABLE void clearDiscoverStatus();
+    Q_INVOKABLE void deleteAffect(const QString &slug);
 
 signals:
     void processChanged();
@@ -148,6 +161,8 @@ signals:
     void affectsChanged();
     void steeringChanged();
     void probeChanged();
+    void discoverChanged();
+    void affectDiscovered(const QString &slug);
 
 private:
     QString detectRepoDir() const;
@@ -159,10 +174,12 @@ private:
     void scheduleSteeringApply();
     void pushSteeringNow();
     void runNextProbeStep();
+    void launchDiscoverProcess();
 
     QString m_repoDir;
     QProcess m_proc;
     QProcess m_gpuProc;
+    QProcess m_discoverProc;
     QTimer m_gpuTimer;
     QTimer m_healthTimer;
     QTimer m_steerDebounce;
@@ -209,4 +226,15 @@ private:
     QString m_probeLess;
     QString m_probeNeutral;
     QString m_probeMore;
+
+    // Async custom affect neuron discovery state
+    bool m_discovering = false;
+    bool m_discoverError = false;
+    bool m_discoverWaitStop = false;
+    bool m_discoverResumeEngine = false;
+    bool m_discoverOomSeen = false;
+    QString m_discoverStatus;
+    QString m_discoverPendingLabel;
+    QString m_discoverPendingDesc;
+    QString m_discoverSlug;
 };

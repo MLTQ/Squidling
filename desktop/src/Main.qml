@@ -21,6 +21,52 @@ ApplicationWindow {
     property int activeTab: 0  // 0 = Telemetry, 1 = Affect, 2 = Logs
     property bool helpOpen: false
     property string selectedAffectSlug: backend.affects.length > 0 ? backend.affects[0].slug : ""
+    property string confirmDeleteSlug: ""
+    property string affectFilter: ""
+
+    readonly property bool anyFieldFocused: promptInput.activeFocus || hostField.activeFocus || portField.activeFocus || cudaField.activeFocus
+                                         || discoverLabelInput.activeFocus || discoverDescInput.activeFocus || affectFilterInput.activeFocus
+
+    function filteredAffects() {
+        var q = win.affectFilter.trim().toLowerCase();
+        var all = backend.affects;
+        if (!q) return all;
+        var out = [];
+        for (var i = 0; i < all.length; ++i) {
+            var a = all[i];
+            var hay = (a.label + " " + a.slug + " " + a.opposite + " " + a.description).toLowerCase();
+            if (hay.indexOf(q) >= 0) out.push(a);
+        }
+        return out;
+    }
+
+    Timer {
+        id: deleteConfirmTimer
+        interval: 2600
+        onTriggered: win.confirmDeleteSlug = ""
+    }
+
+    Connections {
+        target: backend
+        function onAffectDiscovered(slug) {
+            win.selectedAffectSlug = slug;
+            discoverLabelInput.text = "";
+            discoverDescInput.text = "";
+            affectFilterInput.text = "";
+        }
+        function onAffectsChanged() {
+            var all = backend.affects;
+            if (all.length === 0) {
+                win.selectedAffectSlug = "";
+                return;
+            }
+            var found = false;
+            for (var i = 0; i < all.length; ++i) {
+                if (all[i].slug === win.selectedAffectSlug) { found = true; break; }
+            }
+            if (!found) win.selectedAffectSlug = all[0].slug;
+        }
+    }
 
     readonly property color panelBg: "#11151d"
     readonly property color cellBg: "#0d1118"
@@ -29,16 +75,16 @@ ApplicationWindow {
     readonly property color textMuted: "#7d8b9e"
     readonly property int r: Math.min(6, theme.radius)
 
-    Shortcut { sequence: "Space"; context: Qt.ApplicationShortcut; onActivated: if (!promptInput.activeFocus && !hostField.activeFocus && !portField.activeFocus && !cudaField.activeFocus) backend.toggleEngine() }
-    Shortcut { sequence: "R"; context: Qt.ApplicationShortcut; onActivated: if (!promptInput.activeFocus) backend.restartEngine() }
-    Shortcut { sequence: "1"; context: Qt.ApplicationShortcut; onActivated: if (!promptInput.activeFocus) win.activeTab = 0 }
-    Shortcut { sequence: "2"; context: Qt.ApplicationShortcut; onActivated: if (!promptInput.activeFocus) win.activeTab = 1 }
-    Shortcut { sequence: "3"; context: Qt.ApplicationShortcut; onActivated: if (!promptInput.activeFocus) win.activeTab = 2 }
-    Shortcut { sequence: "0"; context: Qt.ApplicationShortcut; onActivated: if (!promptInput.activeFocus) backend.resetAffects() }
-    Shortcut { sequence: "C"; context: Qt.ApplicationShortcut; onActivated: if (!promptInput.activeFocus) backend.copyCli() }
-    Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; onActivated: win.helpOpen = !win.helpOpen }
-    Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; onActivated: win.helpOpen = false }
-    Shortcut { sequence: "Q"; context: Qt.ApplicationShortcut; onActivated: if (!promptInput.activeFocus) Qt.quit() }
+    Shortcut { sequence: "Space"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.toggleEngine() }
+    Shortcut { sequence: "R"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.restartEngine() }
+    Shortcut { sequence: "1"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 0 }
+    Shortcut { sequence: "2"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 1 }
+    Shortcut { sequence: "3"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 2 }
+    Shortcut { sequence: "0"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.resetAffects() }
+    Shortcut { sequence: "C"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.copyCli() }
+    Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.helpOpen = !win.helpOpen }
+    Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; onActivated: { win.helpOpen = false; win.confirmDeleteSlug = ""; } }
+    Shortcut { sequence: "Q"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) Qt.quit() }
 
     component SegButton: Rectangle {
         property string text: ""
@@ -644,10 +690,114 @@ ApplicationWindow {
                         }
 
                         Rectangle {
-                            height: 24; width: 92; radius: Math.min(4, theme.radius)
+                            Layout.preferredHeight: 24; Layout.preferredWidth: 92; radius: Math.min(4, theme.radius)
                             color: "#221417"; border.width: 1; border.color: "#7f1d1d"
                             Text { anchors.centerIn: parent; text: "RESET [0]"; font.family: "monospace"; font.pixelSize: 10; color: "#fca5a5" }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: backend.resetAffects() }
+                        }
+                    }
+
+                    // Discover New Concept Neuron + Live Filter Bar
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: backend.discoverStatus.length > 0 ? 64 : 38
+                        radius: r
+                        color: panelBg
+                        border.width: 1
+                        border.color: backend.discovering ? theme.accent : borderCol
+
+                        ColumnLayout {
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            spacing: 4
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+
+                                TextField {
+                                    id: discoverLabelInput
+                                    Layout.preferredWidth: 160
+                                    Layout.preferredHeight: 26
+                                    topPadding: 3; bottomPadding: 3
+                                    enabled: !backend.discovering
+                                    font.family: "monospace"; font.pixelSize: 10
+                                    placeholderText: "New concept..."
+                                    onAccepted: if (text.trim().length > 0 && !backend.discovering) backend.discoverAffect(text, discoverDescInput.text)
+                                }
+
+                                TextField {
+                                    id: discoverDescInput
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 26
+                                    topPadding: 3; bottomPadding: 3
+                                    enabled: !backend.discovering
+                                    font.family: "monospace"; font.pixelSize: 10
+                                    placeholderText: "Behavioral cue (optional)"
+                                    onAccepted: if (discoverLabelInput.text.trim().length > 0 && !backend.discovering) backend.discoverAffect(discoverLabelInput.text, text)
+                                }
+
+                                Rectangle {
+                                    Layout.preferredHeight: 26
+                                    Layout.preferredWidth: 102
+                                    radius: Math.min(4, theme.radius)
+                                    color: backend.discovering ? "#2a1619"
+                                         : (discoverLabelInput.text.trim().length > 0 ? theme.accent : "#181e29")
+                                    border.width: 1
+                                    border.color: backend.discovering ? "#b91c1c"
+                                                : (discoverLabelInput.text.trim().length > 0 ? theme.accent : borderCol)
+                                    Text {
+                                        anchors.centerIn: parent
+                                        font.family: "monospace"; font.pixelSize: 10; font.bold: true
+                                        color: backend.discovering ? "#fca5a5"
+                                             : (discoverLabelInput.text.trim().length > 0 ? theme.accentForeground : textMuted)
+                                        text: backend.discovering ? "ABORT" : "+ DISCOVER"
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (backend.discovering) backend.cancelDiscover();
+                                            else if (discoverLabelInput.text.trim().length > 0) backend.discoverAffect(discoverLabelInput.text, discoverDescInput.text);
+                                        }
+                                    }
+                                }
+
+                                Rectangle { Layout.preferredWidth: 1; Layout.preferredHeight: 20; color: borderCol }
+
+                                TextField {
+                                    id: affectFilterInput
+                                    Layout.preferredWidth: 132
+                                    Layout.preferredHeight: 26
+                                    topPadding: 3; bottomPadding: 3
+                                    font.family: "monospace"; font.pixelSize: 10
+                                    placeholderText: "Filter list..."
+                                    onTextChanged: win.affectFilter = text
+                                }
+                            }
+
+                            RowLayout {
+                                visible: backend.discoverStatus.length > 0
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Rectangle {
+                                    width: 6; height: 6; radius: 3
+                                    color: backend.discovering ? theme.accent : (backend.discoverError ? "#ef4444" : "#34d399")
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: backend.discoverStatus
+                                    font.family: "monospace"; font.pixelSize: 9
+                                    color: backend.discoverError ? "#fca5a5" : (backend.discovering ? textPrimary : "#6ee7b7")
+                                    elide: Text.ElideRight
+                                }
+                                Text {
+                                    visible: !backend.discovering
+                                    text: "×"
+                                    font.family: "monospace"; font.pixelSize: 11; color: textMuted
+                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: backend.clearDiscoverStatus() }
+                                }
+                            }
                         }
                     }
 
@@ -657,7 +807,11 @@ ApplicationWindow {
                         Layout.fillHeight: true
                         clip: true
                         spacing: 7
-                        model: backend.affects
+                        model: {
+                            var _dep1 = backend.affects;
+                            var _dep2 = win.affectFilter;
+                            return win.filteredAffects();
+                        }
                         delegate: Rectangle {
                             width: ListView.view.width
                             height: 76
@@ -692,6 +846,37 @@ ApplicationWindow {
                                         text: (modelData.strength > 0 ? "+" : "") + modelData.strength.toFixed(2)
                                         font.family: "monospace"; font.pixelSize: 12; font.bold: true
                                         color: modelData.strength > 0.02 ? "#34d399" : (modelData.strength < -0.02 ? "#fbbf24" : textMuted)
+                                    }
+                                    Rectangle {
+                                        readonly property bool armed: win.confirmDeleteSlug === modelData.slug
+                                        Layout.preferredHeight: 18
+                                        Layout.preferredWidth: armed ? 42 : 20
+                                        radius: Math.min(3, theme.radius)
+                                        color: armed ? "#450a0a" : "transparent"
+                                        border.width: 1
+                                        border.color: armed ? "#dc2626" : "#252f3f"
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: parent.armed ? "DEL?" : "×"
+                                            font.family: "monospace"
+                                            font.pixelSize: parent.armed ? 9 : 11
+                                            font.bold: parent.armed
+                                            color: parent.armed ? "#fca5a5" : textMuted
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (win.confirmDeleteSlug === modelData.slug) {
+                                                    deleteConfirmTimer.stop();
+                                                    win.confirmDeleteSlug = "";
+                                                    backend.deleteAffect(modelData.slug);
+                                                } else {
+                                                    win.confirmDeleteSlug = modelData.slug;
+                                                    deleteConfirmTimer.restart();
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 RowLayout {
