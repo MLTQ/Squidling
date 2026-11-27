@@ -20,6 +20,9 @@
 
 Backend::Backend(QObject *parent) : QObject(parent) {
     m_repoDir = detectRepoDir();
+    const QString envSock = qEnvironmentVariable("SQUIDLING_TAP_SOCKET");
+    if (!envSock.isEmpty())
+        m_tapSocket = envSock;
     const QString defaultEs = "es_runs/overnight_rsi_v2/squidling_overnight_best.safetensors";
     if (QFileInfo::exists(resolvePath(defaultEs)))
         m_esWeights = defaultEs;
