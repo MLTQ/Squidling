@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <span>
 #include <string>
 
 namespace ingine::model {
@@ -34,6 +35,19 @@ struct TapHeaderV1 {
 };
 static_assert(sizeof(TapHeaderV1) == 40, "TapHeaderV1 must be 40 bytes");
 
+// Fixed 24-byte little-endian header for token-ID stream packets ("ITOK"), followed by `num_tokens` int32_t IDs.
+// Sent alongside ITAP packets on the same AF_UNIX SOCK_DGRAM socket with zero GPU synchronization.
+struct TapTokenHeaderV1 {
+  std::uint32_t magic;       // 0x4B4F5449 ("ITOK")
+  std::uint16_t version;     // 1
+  std::uint16_t phase;       // TapPhase (Prefill tail or Decode tokens)
+  std::uint16_t num_tokens;  // count of int32_t token IDs following header
+  std::uint16_t reserved;    // 0
+  std::int32_t pos;          // sequence position
+  std::uint64_t timestamp_us;
+};
+static_assert(sizeof(TapTokenHeaderV1) == 24, "TapTokenHeaderV1 must be 24 bytes");
+
 class TapStreamer {
  public:
   explicit TapStreamer(std::string socket_path);
@@ -50,6 +64,9 @@ class TapStreamer {
 
   // Sends a 40-byte Idle header (no payload) when a generation finishes.
   void emit_idle(std::int32_t pos) noexcept;
+
+  // Sends a lightweight ITOK packet containing exact token IDs (prompt tail on prefill, or emitted decode tokens).
+  void emit_tokens(TapPhase phase, std::int32_t pos, std::span<const std::int32_t> tokens) noexcept;
 
  private:
   void send_bytes(const void* buf, std::size_t len) noexcept;

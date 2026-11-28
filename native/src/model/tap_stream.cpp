@@ -15,6 +15,7 @@ namespace ingine::model {
 namespace {
 
 constexpr std::uint32_t kTapMagic = 0x50415449u;  // "ITAP"
+constexpr std::uint32_t kTokMagic = 0x4B4F5449u;  // "ITOK"
 constexpr std::size_t kPayloadBytes = std::size_t(NUM_TAPS) * std::size_t(HIDDEN) * 2;
 constexpr std::size_t kPacketBytes = sizeof(TapHeaderV1) + kPayloadBytes;
 
@@ -96,6 +97,24 @@ void TapStreamer::emit_idle(std::int32_t pos) noexcept {
   hdr.reserved = 0;
   hdr.timestamp_us = now_us();
   send_bytes(&hdr, sizeof(hdr));
+}
+
+void TapStreamer::emit_tokens(TapPhase phase, std::int32_t pos, std::span<const std::int32_t> tokens) noexcept {
+  if (fd_ < 0 || tokens.empty()) return;
+  constexpr std::size_t kMaxChunk = 128;
+  const std::size_t count = tokens.size() > kMaxChunk ? kMaxChunk : tokens.size();
+  alignas(8) std::uint8_t buf[sizeof(TapTokenHeaderV1) + kMaxChunk * sizeof(std::int32_t)];
+  TapTokenHeaderV1 hdr{};
+  hdr.magic = kTokMagic;
+  hdr.version = 1;
+  hdr.phase = static_cast<std::uint16_t>(phase);
+  hdr.num_tokens = static_cast<std::uint16_t>(count);
+  hdr.reserved = 0;
+  hdr.pos = pos;
+  hdr.timestamp_us = now_us();
+  std::memcpy(buf, &hdr, sizeof(hdr));
+  std::memcpy(buf + sizeof(hdr), tokens.data(), count * sizeof(std::int32_t));
+  send_bytes(buf, sizeof(hdr) + count * sizeof(std::int32_t));
 }
 
 void TapStreamer::send_bytes(const void* buf, std::size_t len) noexcept {

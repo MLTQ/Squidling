@@ -622,12 +622,108 @@ ApplicationWindow {
                     Layout.fillHeight: true
                     spacing: 0
 
-                    TapScopeItem {
-                        id: tapScope
+                    Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        socketPath: backend.tapSocket
-                        accentColor: theme.accent
+
+                        TapScopeItem {
+                            id: tapScope
+                            anchors.fill: parent
+                            socketPath: backend.tapSocket
+                            tokenizerPath: backend.repoDir + "/models/Inkling-2-Mini/tokenizer.json"
+                            accentColor: theme.accent
+                        }
+
+                        // Live Decoded Output Stream Panel directly beneath the 3D Surprisal Sphere
+                        Rectangle {
+                            readonly property real pad: 10
+                            readonly property real sphereBottom: pad + (tapScope.height - 3 * pad) * 0.62
+                            x: tapScope.width * 0.50 + 5
+                            y: sphereBottom + pad
+                            width: Math.max(120, tapScope.width * 0.50 - 15)
+                            height: Math.max(60, tapScope.height - y - pad)
+                            color: "#10141b"
+                            border.width: 1
+                            border.color: "#1e2631"
+
+                            ColumnLayout {
+                                anchors.fill: parent
+                                anchors.margins: 0
+                                spacing: 0
+
+                                // Header bar
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 22
+                                    Layout.leftMargin: 8
+                                    Layout.rightMargin: 8
+                                    spacing: 6
+
+                                    Rectangle {
+                                        width: 6; height: 6; radius: 3
+                                        color: tapScope.phase === "decode" ? "#34d399"
+                                             : (tapScope.phase === "prefill" ? "#fbbf24" : "#394456")
+                                    }
+                                    Text {
+                                        text: "LIVE OUTPUT"
+                                        font.family: "monospace"; font.pixelSize: 10; font.bold: true; color: textMuted
+                                    }
+                                    Text {
+                                        visible: tapScope.liveTokens > 0
+                                        text: (tapScope.exactStream ? "FULL" : "SAMPLED") + " · " + tapScope.liveTokens + " tok"
+                                        font.family: "monospace"; font.pixelSize: 9
+                                        color: tapScope.exactStream ? "#34d399" : "#fbbf24"
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Text {
+                                        text: "COPY"
+                                        font.family: "monospace"; font.pixelSize: 9; color: textMuted
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: tapScope.copyOutput() }
+                                    }
+                                    Text {
+                                        text: "CLR"
+                                        font.family: "monospace"; font.pixelSize: 9; color: textMuted
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: tapScope.clearOutput() }
+                                    }
+                                }
+
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: "#19202b" }
+
+                                Flickable {
+                                    id: outputFlick
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    clip: true
+                                    contentWidth: width
+                                    contentHeight: Math.max(height, liveOutArea.implicitHeight + 8)
+                                    boundsBehavior: Flickable.StopAtBounds
+
+                                    property bool stickBottom: true
+                                    onContentYChanged: {
+                                        if (moving) stickBottom = (contentY + height >= contentHeight - 24);
+                                    }
+                                    onContentHeightChanged: {
+                                        if (stickBottom) contentY = Math.max(0, contentHeight - height);
+                                    }
+
+                                    TextArea {
+                                        id: liveOutArea
+                                        width: outputFlick.width
+                                        readOnly: true
+                                        selectByMouse: true
+                                        wrapMode: TextArea.Wrap
+                                        topPadding: 5; bottomPadding: 6; leftPadding: 8; rightPadding: 8
+                                        font.family: "monospace"
+                                        font.pixelSize: 10
+                                        color: tapScope.liveOutput.length > 0 ? "#cbd5e1" : "#4b5869"
+                                        background: null
+                                        text: tapScope.liveOutput.length > 0
+                                              ? tapScope.liveOutput
+                                              : "(idle — live decoded prompt tail & generated tokens appear here)"
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Bottom Telemetry Numeric Strip

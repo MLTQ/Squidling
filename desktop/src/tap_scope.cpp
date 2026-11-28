@@ -1,8 +1,13 @@
 #include "tap_scope.h"
+#include "token_decoder.h"
 
+#include <QClipboard>
+#include <QGuiApplication>
+#include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QRadialGradient>
 
 #include <sys/socket.h>
@@ -12,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 
 namespace {
 
@@ -32,6 +38,17 @@ struct TapHeaderV1 {
     std::uint64_t timestamp_us;
 };
 static_assert(sizeof(TapHeaderV1) == 40);
+
+struct TapTokenHeaderV1 {
+    std::uint32_t magic;       // 0x4B4F5449 ("ITOK")
+    std::uint16_t version;     // 1
+    std::uint16_t phase;       // 0=Prefill tail, 1=Decode
+    std::uint16_t num_tokens;
+    std::uint16_t reserved;
+    std::int32_t pos;
+    std::uint64_t timestamp_us;
+};
+static_assert(sizeof(TapTokenHeaderV1) == 24);
 
 struct Vec3 {
     double x = 0.0, y = 0.0, z = 0.0;
@@ -90,6 +107,10 @@ TapScopeItem::TapScopeItem(QQuickItem *parent) : QQuickPaintedItem(parent) {
             m_telemetryDirty = false;
             emit telemetryChanged();
         }
+        if (m_outputDirty) {
+            m_outputDirty = false;
+            emit outputChanged();
+        }
         update();
     });
     m_animTimer.start();
@@ -107,6 +128,42 @@ void TapScopeItem::setSocketPath(const QString &path) {
     m_socketPath = path;
     openSocket();
     emit socketPathChanged();
+}
+
+void TapScopeItem::setTokenizerPath(const QString &path) {
+    if (path == m_tokenizerPath)
+        return;
+    m_tokenizerPath = path;
+    emit tokenizerPathChanged();
+    if (path.isEmpty())
+        return;
+    QPointer<TapScopeItem> self(this);
+    std::thread([self, path]() {
+        auto dec = std::make_shared<TokenDecoder>();
+        if (!dec->loadFile(path))
+            return;
+        if (!self)
+            return;
+        QMetaObject::invokeMethod(self, [self, dec]() {
+            if (!self)
+                return;
+            self->m_decoder = dec;
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void TapScopeItem::clearOutput() {
+    m_liveOutput.clear();
+    m_utf8Pending.clear();
+    m_liveTokens = 0;
+    m_lastOutputPhase = -1;
+    m_outputDirty = false;
+    emit outputChanged();
+}
+
+void TapScopeItem::copyOutput() {
+    if (auto *cb = QGuiApplication::clipboard())
+        cb->setText(m_liveOutput);
 }
 
 void TapScopeItem::setAccentColor(const QColor &c) {
@@ -220,7 +277,7 @@ void TapScopeItem::openSocket() {
 
 void TapScopeItem::onSocketReadable() {
     std::uint8_t buf[32768];
-    for (int iter = 0; iter < 32; ++iter) {
+    for (int iter = 0; iter < 64; ++iter) {
         const ssize_t n = ::recv(m_fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n <= 0)
             break;
@@ -228,7 +285,69 @@ void TapScopeItem::onSocketReadable() {
     }
 }
 
+void TapScopeItem::appendDecodedText(const QString &text) {
+    if (text.isEmpty())
+        return;
+    m_liveOutput.append(text);
+    constexpr qsizetype kMaxChars = 6500;
+    if (m_liveOutput.size() > kMaxChars)
+        m_liveOutput.remove(0, m_liveOutput.size() - kMaxChars);
+    m_outputDirty = true;
+}
+
+void TapScopeItem::handleTokenPacket(const std::uint8_t *data, std::size_t len) {
+    if (len < sizeof(TapTokenHeaderV1))
+        return;
+    TapTokenHeaderV1 hdr{};
+    std::memcpy(&hdr, data, sizeof(hdr));
+    if (hdr.version != 1 || hdr.num_tokens == 0)
+        return;
+    const std::size_t need = sizeof(TapTokenHeaderV1) + std::size_t(hdr.num_tokens) * sizeof(std::int32_t);
+    if (len < need)
+        return;
+
+    m_exactStream = true;
+    const auto *ids = reinterpret_cast<const std::int32_t *>(data + sizeof(TapTokenHeaderV1));
+    if (hdr.phase == 0) {
+        m_utf8Pending.clear();
+        QString hdrLine = QString("%1── REQ (ctx %2) ──\n")
+                              .arg(m_liveOutput.isEmpty() ? "" : "\n\n")
+                              .arg(hdr.pos);
+        appendDecodedText(hdrLine);
+        if (m_decoder) {
+            QString promptTail;
+            for (std::uint16_t i = 0; i < hdr.num_tokens; ++i)
+                promptTail.append(m_decoder->decodeToken(ids[i], m_utf8Pending));
+            promptTail = promptTail.trimmed();
+            if (!promptTail.isEmpty())
+                appendDecodedText(promptTail + "\n");
+        }
+        m_utf8Pending.clear();
+        m_lastOutputPhase = 0;
+        return;
+    }
+
+    if (m_lastOutputPhase != 1 && !m_liveOutput.isEmpty() && !m_liveOutput.endsWith('\n'))
+        appendDecodedText("\n");
+    m_lastOutputPhase = 1;
+    m_liveTokens += hdr.num_tokens;
+    if (!m_decoder)
+        return;
+    QString chunk;
+    for (std::uint16_t i = 0; i < hdr.num_tokens; ++i)
+        chunk.append(m_decoder->decodeToken(ids[i], m_utf8Pending));
+    appendDecodedText(chunk);
+}
+
 void TapScopeItem::handlePacket(const std::uint8_t *data, std::size_t len) {
+    if (len < 4)
+        return;
+    std::uint32_t magic = 0;
+    std::memcpy(&magic, data, sizeof(magic));
+    if (magic == 0x4B4F5449u) {  // "ITOK"
+        handleTokenPacket(data, len);
+        return;
+    }
     if (len < sizeof(TapHeaderV1))
         return;
     TapHeaderV1 hdr{};
@@ -250,8 +369,24 @@ void TapScopeItem::handlePacket(const std::uint8_t *data, std::size_t len) {
     m_phase = (hdr.phase == 0) ? "prefill" : "decode";
 
     // Reset latent sphere walk origin on new prompt/generation
-    if (hdr.phase == 0 || (m_prevPos >= 0 && hdr.pos < m_prevPos)) {
+    const bool newReq = (hdr.phase == 0 || (m_prevPos >= 0 && hdr.pos < m_prevPos));
+    if (newReq) {
         m_curX = m_curY = m_curZ = 0.f;
+    }
+    // Fallback token decoding from ITAP packets when connected to an older ingine-serve before restart
+    if (!m_exactStream && m_decoder && hdr.token_id >= 0) {
+        if (newReq && m_lastOutputPhase != 0) {
+            m_utf8Pending.clear();
+            appendDecodedText(QString("%1── REQ (pos %2) ──\n")
+                                  .arg(m_liveOutput.isEmpty() ? "" : "\n\n")
+                                  .arg(hdr.pos));
+            m_lastOutputPhase = 0;
+        }
+        if (hdr.phase == 1) {
+            m_lastOutputPhase = 1;
+            ++m_liveTokens;
+            appendDecodedText(m_decoder->decodeToken(hdr.token_id, m_utf8Pending));
+        }
     }
     m_prevPos = hdr.pos;
 
@@ -378,9 +513,10 @@ void TapScopeItem::paint(QPainter *p) {
     const double pad = 10.0;
     const double leftW = (width() - 3 * pad) * 0.50;
     const double waveH = (height() - 3 * pad) * 0.56;
+    const double sphereH = (height() - 3 * pad) * 0.62;
     const QRectF waveRect(pad, pad, leftW, waveH);
     const QRectF specRect(pad, waveRect.bottom() + pad, leftW, std::max(60.0, height() - waveRect.bottom() - 2 * pad));
-    const QRectF sphereRect(waveRect.right() + pad, pad, width() - waveRect.right() - 2 * pad, height() - 2 * pad);
+    const QRectF sphereRect(waveRect.right() + pad, pad, width() - waveRect.right() - 2 * pad, sphereH);
     m_sphereRect = sphereRect;
 
     auto drawPanel = [&](const QRectF &r, const QString &title) {

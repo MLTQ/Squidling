@@ -342,9 +342,20 @@ class EngineGenerator final : public Generator {
 
     auto t = std::chrono::steady_clock::now();
     try {
+      if (tap_streamer_ && !prompt.empty()) {
+        const std::size_t tail = prompt.size() > 64 ? 64 : prompt.size();
+        tap_streamer_->emit_tokens(TapPhase::Prefill, n, prompt.subspan(prompt.size() - tail, tail));
+      }
       prefill(prompt, full_prompt.images, stats);
       stats.prompt_tokens = n;
       stats.image_tokens = image_tokens;
+      std::function<bool(std::span<const std::int32_t>)> tap_on_tokens =
+          tap_streamer_
+              ? std::function<bool(std::span<const std::int32_t>)>([&](std::span<const std::int32_t> toks) {
+                  if (!toks.empty()) tap_streamer_->emit_tokens(TapPhase::Decode, int(tokens_in_state_.size()), toks);
+                  return on_tokens(toks);
+                })
+              : on_tokens;
       if (spec_) {
         std::int32_t token = sample(static_cast<const float*>(logits_.p), sampling, rng);
         if (!sampling.forced.empty()) token = sampling.forced[0];
@@ -352,11 +363,11 @@ class EngineGenerator final : public Generator {
         t = std::chrono::steady_clock::now();
         if (max_new_tokens > 0) {
           drafter_->set_seed(rng.seed);
-          spec_->generate(token, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats, tokens_in_state_,
+          spec_->generate(token, max_new_tokens, sampling, rng, stop_ids, tap_on_tokens, stats, tokens_in_state_,
                           tap_streamer_.get());
         }
       } else {
-        decode(n, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats, t);
+        decode(n, max_new_tokens, sampling, rng, stop_ids, tap_on_tokens, stats, t);
       }
       CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
       if (tap_streamer_) tap_streamer_->emit_idle(int(tokens_in_state_.size()));
