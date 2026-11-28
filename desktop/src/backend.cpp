@@ -24,8 +24,11 @@ Backend::Backend(QObject *parent) : QObject(parent) {
     const QString envSock = qEnvironmentVariable("SQUIDLING_TAP_SOCKET");
     if (!envSock.isEmpty())
         m_tapSocket = envSock;
+    const QString cleanEs = "es_runs/overnight_rsi_v2/squidling_overnight_clean_no_unembed.safetensors";
     const QString defaultEs = "es_runs/overnight_rsi_v2/squidling_overnight_best.safetensors";
-    if (QFileInfo::exists(resolvePath(defaultEs)))
+    if (QFileInfo::exists(resolvePath(cleanEs)))
+        m_esWeights = cleanEs;
+    else if (QFileInfo::exists(resolvePath(defaultEs)))
         m_esWeights = defaultEs;
 
     m_proc.setProcessChannelMode(QProcess::MergedChannels);

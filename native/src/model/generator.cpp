@@ -91,13 +91,50 @@ class EngineGenerator final : public Generator {
     std::vector<float> gain(std::size_t(MAX_VISITS) * HIDDEN, 0.0f);
     bool any_nonzero = false;
 
+    const LoopPlan& rt_plan = rt_.state().plan;
+    const int rt_nv = rt_plan.num_visits;
+    constexpr int kLoopLen = LOOP_END - LOOP_START;
+
     for (const auto& spec : cfg.layers) {
       if (spec.path.empty() || std::abs(spec.strength) < 1e-6f) continue;
       SafetensorsFile sf(spec.path);
       const bool use_bias = (spec.mode == "both" || spec.mode == "bias");
       const bool use_neurons = (spec.mode == "both" || spec.mode == "neurons");
       const int v_lo = std::max(0, spec.visit_min);
-      const int v_hi = std::min(MAX_VISITS - 1, spec.visit_max);
+      const int v_hi = std::min(rt_nv - 1, spec.visit_max);
+
+      // Detect calibrated loop_passes from safetensors metadata (default 3) so 3-pass vectors
+      // automatically align prelude, loop passes (mirroring final pass onto pass 4/5), and postlude
+      // onto any active runtime loop-pass count without leaving pass 4+ or postlude unsteered!
+      int file_passes = PASSES;
+      if (auto it = sf.metadata().find("loop_passes"); it != sf.metadata().end()) {
+        try {
+          const int parsed = std::stoi(it->second);
+          if (parsed >= 1 && parsed <= MAX_PASSES) file_passes = parsed;
+        } catch (...) {
+        }
+      }
+      // Preserve total loop-pass residual energy when expanding a 3P vector onto 4P/5P:
+      // scale all loop visits by sqrt(file_passes / rt_passes) (~0.866x on 4P) and gently damp
+      // late postlude visits (0.65x when rt_passes > file_passes) so Pass 4+ stays expressive
+      // without destabilizing logits or arithmetic/JSON integrity.
+      const float extra_pass_ratio =
+          (rt_plan.num_passes > file_passes)
+              ? std::sqrt(float(file_passes) / float(rt_plan.num_passes)) * 0.88f
+              : 1.0f;
+      const float postlude_ratio = (rt_plan.num_passes > file_passes) ? 0.65f : 1.0f;
+      auto map_visit = [&](int rt_v, float& pass_scale) -> int {
+        pass_scale = 1.0f;
+        const Visit& vis = rt_plan.visits[rt_v];
+        if (vis.layer < LOOP_START) return vis.layer;
+        if (vis.layer < LOOP_END) {
+          const int src_p = vis.pass < file_passes ? vis.pass : (file_passes - 1);
+          pass_scale = extra_pass_ratio;
+          return LOOP_START + src_p * kLoopLen + (vis.layer - LOOP_START);
+        }
+        pass_scale = postlude_ratio;
+        return LOOP_START + file_passes * kLoopLen + (vis.layer - LOOP_END);
+      };
 
       std::vector<float> file_bias;
       int bias_visits = 0;
@@ -120,9 +157,13 @@ class EngineGenerator final : public Generator {
       }
 
       if (use_bias && !file_bias.empty()) {
-        for (int v = v_lo; v <= std::min(v_hi, bias_visits - 1); ++v) {
+        for (int v = v_lo; v <= v_hi; ++v) {
+          float ps = 1.0f;
+          const int src_v = map_visit(v, ps);
+          if (src_v < 0 || src_v >= bias_visits) continue;
+          const float scale = spec.strength * ps;
           for (int c = 0; c < HIDDEN; ++c) {
-            const float val = spec.strength * file_bias[std::size_t(v) * HIDDEN + c];
+            const float val = scale * file_bias[std::size_t(src_v) * HIDDEN + c];
             if (val != 0.0f) {
               bias[std::size_t(v) * HIDDEN + c] += val;
               any_nonzero = true;
@@ -136,19 +177,25 @@ class EngineGenerator final : public Generator {
           float abs_d;
           float d;
           int v;
+          int src_v;
+          float ps;
           int c;
         };
         std::vector<Cand> cands;
-        const int lim_v = std::min(v_hi, d_visits - 1);
-        cands.reserve(std::size_t(std::max(0, lim_v - v_lo + 1)) * HIDDEN);
-        for (int v = v_lo; v <= lim_v; ++v) {
+        cands.reserve(std::size_t(std::max(0, v_hi - v_lo + 1)) * HIDDEN);
+        for (int v = v_lo; v <= v_hi; ++v) {
+          float ps = 1.0f;
+          const int src_v = map_visit(v, ps);
+          if (src_v < 0 || src_v >= d_visits) continue;
           for (int c = 0; c < HIDDEN; ++c) {
-            const float dv = file_d[std::size_t(v) * HIDDEN + c];
+            const float dv = file_d[std::size_t(src_v) * HIDDEN + c];
             const float ad = std::abs(dv);
-            if (ad > 0.25f) cands.push_back({ad, dv, v, c});
+            if (ad > 0.25f) cands.push_back({ad, dv, v, src_v, ps, c});
           }
         }
-        const int k = std::max(1, std::min(spec.top_k, int(cands.size())));
+        // Scale effective K proportionally when expanded onto 4P/5P so every pass retains full neuron density
+        const int scaled_k = std::max(1, (spec.top_k * rt_plan.num_passes) / std::max(1, file_passes));
+        const int k = std::max(1, std::min(scaled_k, int(cands.size())));
         if (k < int(cands.size())) {
           std::nth_element(cands.begin(), cands.begin() + k, cands.end(),
                            [](const Cand& a, const Cand& b) { return a.abs_d > b.abs_d; });
@@ -157,36 +204,40 @@ class EngineGenerator final : public Generator {
         float max_d = 1e-6f;
         for (const auto& cd : cands) max_d = std::max(max_d, cd.abs_d);
         // When running in pure sparse "neurons" mode, rescale the selected top-K neurons' additive bias
-        // to partially preserve subspace energy (clamped to 2.8x for stability) so modulating only ~0.5%
-        // of neurons still exerts clear causal leverage without touching any non-affect channels.
+        // to preserve causal subspace energy (clamped to 4.2x for stability) so modulating only the top
+        // affect channels produces unmistakable causal leverage without touching unrelated neurons.
         float sparse_renorm = 1.0f;
         if (!use_bias && !file_bias.empty()) {
           double tot_sq = 0.0, sel_sq = 0.0;
-          for (int v = v_lo; v <= std::min(v_hi, bias_visits - 1); ++v) {
+          for (int v = v_lo; v <= v_hi; ++v) {
+            float ps = 1.0f;
+            const int src_v = map_visit(v, ps);
+            if (src_v < 0 || src_v >= bias_visits) continue;
             for (int c = 0; c < HIDDEN; ++c) {
-              const float bv = file_bias[std::size_t(v) * HIDDEN + c];
+              const float bv = ps * file_bias[std::size_t(src_v) * HIDDEN + c];
               tot_sq += double(bv) * double(bv);
             }
           }
           for (const auto& cd : cands) {
-            if (cd.v < bias_visits) {
-              const float bv = file_bias[std::size_t(cd.v) * HIDDEN + cd.c];
+            if (cd.src_v < bias_visits) {
+              const float bv = cd.ps * file_bias[std::size_t(cd.src_v) * HIDDEN + cd.c];
               sel_sq += double(bv) * double(bv);
             }
           }
           if (sel_sq > 1e-12 && tot_sq > sel_sq) {
-            sparse_renorm = float(std::min(2.8, std::sqrt(tot_sq / sel_sq)));
+            sparse_renorm = float(std::min(4.0, std::sqrt(tot_sq / sel_sq)));
           }
         }
         for (const auto& cd : cands) {
-          const std::size_t off = std::size_t(cd.v) * HIDDEN + cd.c;
+          const std::size_t dst_off = std::size_t(cd.v) * HIDDEN + cd.c;
+          const std::size_t src_off = std::size_t(cd.src_v) * HIDDEN + cd.c;
           const float norm_d = cd.abs_d / max_d;
           const float sgn = cd.d >= 0.0f ? 1.0f : -1.0f;
           // Targeted multiplicative neuron modulation (amplify positive affect neurons / suppress negative)
-          gain[off] += spec.strength * (use_bias ? 0.35f : 0.65f) * sgn * norm_d;
+          gain[dst_off] += spec.strength * cd.ps * (use_bias ? 0.26f : 0.85f) * sgn * norm_d;
           // In pure "neurons" mode, also apply energy-compensated sparse shift ONLY on the top-K neurons!
-          if (!use_bias && cd.v < bias_visits && !file_bias.empty()) {
-            bias[off] += spec.strength * sparse_renorm * file_bias[off];
+          if (!use_bias && cd.src_v < bias_visits && !file_bias.empty()) {
+            bias[dst_off] += spec.strength * cd.ps * sparse_renorm * file_bias[src_off];
           }
           any_nonzero = true;
         }
