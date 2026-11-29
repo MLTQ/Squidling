@@ -72,8 +72,8 @@ int main(int argc, char** argv) {
               es_mode_str = "eggroll";
   int max_ctx = 8192, prefill_chunk = 1024, draft_ctx = 4096, experts_fp4 = 0, es_rank = 8, loop_passes = 3;
   bool dense_fp8 = true, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, embed_cpu = false,
-       spec = false, no_dense_fp8 = false;
-  double spec_threshold = 0.8;
+       spec = false, spec_tree = false, no_dense_fp8 = false;
+  double spec_threshold = 0.65;
 
   ingine::serve::ArgParser ap(
       "squidling-es",
@@ -99,6 +99,7 @@ int main(int argc, char** argv) {
   ap.flag("--embed-cpu", "keep embed.weight in pinned CPU RAM", &embed_cpu);
   ap.option("--experts-fp4", "", "requantize N of L20..23 MXFP8 experts to NVFP4 (0..4)", &experts_fp4);
   ap.flag("--spec", "DSpark speculative decoding", &spec);
+  ap.flag("--spec-tree", "Adaptive best-first Markov tree speculation", &spec_tree);
   ap.option("--spec-threshold", "", "speculative verify threshold", &spec_threshold);
   ap.parse(argc, argv);
 
@@ -128,6 +129,7 @@ int main(int argc, char** argv) {
     opt.embed_cpu = embed_cpu;
     opt.experts_fp4 = experts_fp4;
     opt.spec = spec;
+    opt.spec_tree = spec_tree;
     opt.spec_threshold = float(spec_threshold);
     opt.park_mb = 0;
     opt.vision = false;

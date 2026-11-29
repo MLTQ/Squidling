@@ -32,6 +32,8 @@ class SquidlingEsWorker:
         embed_cpu: bool = True,
         experts_fp4: int = 4,
         spec: bool = True,
+        spec_tree: bool = False,
+        spec_threshold: float = 0.65,
         cuda_visible_devices: str | None = None,
     ) -> None:
         cmd = [
@@ -62,6 +64,9 @@ class SquidlingEsWorker:
             cmd.append("--embed-cpu")
         if spec:
             cmd.append("--spec")
+            if spec_tree:
+                cmd.append("--spec-tree")
+            cmd += ["--spec-threshold", str(spec_threshold)]
 
         env = os.environ.copy()
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"

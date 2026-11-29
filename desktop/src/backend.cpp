@@ -24,12 +24,10 @@ Backend::Backend(QObject *parent) : QObject(parent) {
     const QString envSock = qEnvironmentVariable("SQUIDLING_TAP_SOCKET");
     if (!envSock.isEmpty())
         m_tapSocket = envSock;
-    const QString cleanEs = "es_runs/overnight_rsi_v2/squidling_overnight_clean_no_unembed.safetensors";
-    const QString defaultEs = "es_runs/overnight_rsi_v2/squidling_overnight_best.safetensors";
-    if (QFileInfo::exists(resolvePath(cleanEs)))
-        m_esWeights = cleanEs;
-    else if (QFileInfo::exists(resolvePath(defaultEs)))
-        m_esWeights = defaultEs;
+    // Default to verified Manifold-Safe RSI v3 overlay when present; otherwise safe Base Model
+    const QString v3Es = "es_runs/rsi_v3/squidling_rsi_v3_best.safetensors";
+    if (QFileInfo::exists(resolvePath(v3Es)))
+        m_esWeights = v3Es;
 
     m_proc.setProcessChannelMode(QProcess::MergedChannels);
     connect(&m_proc, &QProcess::readyReadStandardOutput, this, [this] {
@@ -262,7 +260,9 @@ QStringList Backend::buildServeArgs() const {
     if (m_expertsFp4 > 0) a << "--experts-fp4" << QString::number(m_expertsFp4);
     a << "--prefill-chunk" << "1024"
       << "--draft-ctx" << "8192"
-      << "--max-ctx" << QString::number(m_maxCtx);
+      << "--max-ctx" << QString::number(m_maxCtx)
+      << "--top-p" << "0.95"
+      << "--top-k" << "64";
     if (m_noVision) a << "--no-vision";
     if (m_specMode != "off") {
         a << "--spec";
