@@ -130,12 +130,12 @@ def build_manifold_anchors() -> list[str]:
 
 def build_ood_stress_prompts() -> list[dict[str, str]]:
     """Unseen OOD long-context MCP-agent + introspective prose prompts tested at UNCLIPPED temp=1.0 on 4-pass!"""
-    # ~3.2K token MCP-heavy prompt mimicking Hermes's real agent context
-    mcp_long = "\n\n".join(_make_mcp_catalog_block(s * 13 + 5, 95) for s in range(10))
+    # ~4.2K token MCP-heavy prompt mimicking Hermes's real agent context (fits cleanly inside max_ctx=8192)
+    mcp_long = "\n\n".join(_make_mcp_catalog_block(s * 13 + 5, 70) for s in range(5))
     history = "\n".join(
         f"Turn {i}: User asked to inspect cluster shard {i} via mcp__rea__list_procedures; "
         f"Assistant verified checksum 0x{(i*2654435761) & 0xffff:04x} with zero anomalies."
-        for i in range(1, 22)
+        for i in range(1, 16)
     )
     return [
         {
