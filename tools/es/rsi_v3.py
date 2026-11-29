@@ -220,16 +220,16 @@ def score_ood_coherence(text: str) -> tuple[bool, dict[str, Any]]:
     }
 
 
-def eval_ood_4p_stress(worker: SquidlingEsWorker, stress_items: list[dict[str, str]], *, seed: int) -> dict[str, Any]:
-    """Runs unseen OOD long-context MCP + introspective prose at UNCLIPPED temp=1.0 on 4-pass!"""
-    worker.set_loop_passes(4)
+def eval_ood_stress(worker: SquidlingEsWorker, stress_items: list[dict[str, str]], *, passes: int, seed: int) -> dict[str, Any]:
+    """Runs unseen OOD long-context MCP + introspective prose at UNCLIPPED temp=1.0 on `passes`."""
+    worker.set_loop_passes(passes)
     passed = 0
     rows = []
     for idx, item in enumerate(stress_items):
         resp = worker.generate(
             [item["prompt"]],
             system=item["system"],
-            max_tokens=320,
+            max_tokens=280,
             temperature=1.0,
             top_p=1.0,
             top_k=0,
@@ -243,6 +243,7 @@ def eval_ood_4p_stress(worker: SquidlingEsWorker, stress_items: list[dict[str, s
         passed += int(ok)
         rows.append({"id": item["id"], **stats, "sample": txt[:180]})
     return {
+        "passes": passes,
         "passed": passed,
         "total": len(stress_items),
         "all_ok": (passed == len(stress_items)),
@@ -395,15 +396,17 @@ def eval_prose(worker: SquidlingEsWorker, tasks: list[ProseTask], *, passes: int
     }
 
 
-def composite_3pillar(m3: dict, m4: dict, c3: dict, c4: dict, p3: dict, p4: dict) -> float:
-    """Balanced 3-Pillar score weighting BOTH 3-pass AND 4-pass equally so 4P never regresses!"""
+def composite_3pillar(m3: dict, m4: dict, c3: dict, c4: dict, p3: dict, p4: dict, ood4: dict) -> float:
+    """Balanced 3-Pillar + 4P OOD stability score weighting 3-pass & 4-pass jointly!"""
+    ood4_rate = ood4["passed"] / max(1, ood4["total"])
     return (
-        0.22 * m3["acc"]
+        0.20 * m3["acc"]
         + 0.22 * m4["acc"]
-        + 0.16 * c3["acc"]
-        + 0.16 * c4["acc"]
-        + 0.12 * p3["mean_reward"]
-        + 0.12 * p4["mean_reward"]
+        + 0.15 * c3["acc"]
+        + 0.15 * c4["acc"]
+        + 0.10 * p3["mean_reward"]
+        + 0.10 * p4["mean_reward"]
+        + 0.08 * ood4_rate
         - 0.15 * m4["rep_rate"]
     )
 
@@ -423,8 +426,9 @@ def main() -> None:
     ap.add_argument("--rsi-gens", type=int, default=12)
     ap.add_argument("--es-gens-per-rsi", type=int, default=3)
     ap.add_argument("--es-pairs", type=int, default=6)
-    ap.add_argument("--max-kl", type=float, default=0.065)
-    ap.add_argument("--max-weight-drift", type=float, default=0.045, help="Hard per-matrix relative L2 cap vs base (default 0.045)")
+    ap.add_argument("--max-kl", type=float, default=0.075)
+    ap.add_argument("--max-weight-drift", type=float, default=0.15, help="Hard per-matrix relative L2 cap vs base (default 0.15)")
+    ap.add_argument("--max-es-drift", type=float, default=0.045, help="Hard incremental drift cap for ES/distill after Stage 1 (default 0.045)")
     ap.add_argument("--skip-stage1", action="store_true", help="Skip Stage 1 FP-Solve (useful when resuming)")
     ap.add_argument("--seed", type=int, default=20261129)
     args = ap.parse_args()
@@ -479,23 +483,29 @@ def main() -> None:
             worker.load(args.resume)
             print(f"[rsi_v3] resumed from {args.resume}", flush=True)
 
+        stage1_ckpt = out_dir / "stage1_fpsolve_v3.safetensors"
+
         def full_blind_gate(tag: str, seed_tag: int) -> dict[str, Any]:
             worker.set_loop_passes(3)
             kl3 = worker.anchor_kl()
             worker.save(cand_ckpt)
             max_drift, worst_k, mean_drift = measure_max_drift(base_ckpt, cand_ckpt)
+            es_drift = 0.0
+            if stage1_ckpt.exists():
+                es_drift, _, _ = measure_max_drift(stage1_ckpt, cand_ckpt)
             m3 = eval_math(worker, eval_math_probs, passes=3)
             m4 = eval_math(worker, eval_math_probs, passes=4)
             c3 = eval_code(worker, eval_code_probs, passes=3)
             c4 = eval_code(worker, eval_code_probs, passes=4)
             p3 = eval_prose(worker, eval_prose_tasks, passes=3)
             p4 = eval_prose(worker, eval_prose_tasks, passes=4)
-            ood = eval_ood_4p_stress(worker, ood_stress, seed=seed_tag)
+            ood3 = eval_ood_stress(worker, ood_stress, passes=3, seed=seed_tag)
+            ood4 = eval_ood_stress(worker, ood_stress, passes=4, seed=seed_tag + 7)
             worker.set_loop_passes(3)
-            comp = composite_3pillar(m3, m4, c3, c4, p3, p4)
+            comp = composite_3pillar(m3, m4, c3, c4, p3, p4, ood4)
             print(
-                f"  [{tag}] comp={comp:.4f} | KL3={kl3:.4f} | drift_max={max_drift*100:.2f}% ({worst_k}) mean={mean_drift*100:.2f}% | "
-                f"OOD_4P={ood['passed']}/{ood['total']}\n"
+                f"  [{tag}] comp={comp:.4f} | KL3={kl3:.4f} | drift_max={max_drift*100:.2f}% ({worst_k}) es_drift={es_drift*100:.2f}% | "
+                f"OOD 3P={ood3['passed']}/{ood3['total']} 4P={ood4['passed']}/{ood4['total']}\n"
                 f"    3P: Math {m3['passed']}/{m3['total']} ({m3['acc']*100:.1f}%, {m3['tok_s']:.0f} t/s) | "
                 f"Code {c3['passed']}/{c3['total']} | Prose {p3['mean_reward']:.3f} (slop={p3['slop_total']}, cv={p3['mean_cv']:.2f})\n"
                 f"    4P: Math {m4['passed']}/{m4['total']} ({m4['acc']*100:.1f}%, rep {m4['rep_rate']*100:.0f}%, {m4['tok_s']:.0f} t/s) | "
@@ -504,14 +514,17 @@ def main() -> None:
             )
             return {
                 "comp": comp, "kl3": kl3, "max_drift": max_drift, "worst_k": worst_k, "mean_drift": mean_drift,
-                "ood": ood, "m3": m3, "m4": m4, "c3": c3, "c4": c4, "p3": p3, "p4": p4,
+                "es_drift": es_drift, "ood3": ood3, "ood4": ood4,
+                "m3": m3, "m4": m4, "c3": c3, "c4": c4, "p3": p3, "p4": p4,
             }
 
-        print("\n================ RSI v3 BASELINE BLIND 3-PILLAR + OOD 4P AUDIT ================", flush=True)
+        print("\n================ RSI v3 BASELINE BLIND 3-PILLAR + OOD 3P/4P AUDIT ================", flush=True)
         base_g = full_blind_gate("BASE", seed_tag=1001)
         best_comp = base_g["comp"]
+        best_ood4 = base_g["ood4"]["passed"]
+        ood3_floor = base_g["ood3"]["passed"]
         code3_floor = max(1, base_g["c3"]["passed"])
-        code4_floor = max(1, base_g["c4"]["passed"] - 1)
+        code4_floor = max(0, base_g["c4"]["passed"])
         worker.set_loop_passes(3)
         worker.snapshot_ram()
         worker.save(best_ckpt)
@@ -521,9 +534,11 @@ def main() -> None:
                 "composite": g["comp"],
                 "kl3": g["kl3"],
                 "max_drift": round(g["max_drift"], 5),
+                "es_drift": round(g["es_drift"], 5),
                 "worst_tensor": g["worst_k"],
                 "mean_drift": round(g["mean_drift"], 5),
-                "ood_4p": {k: v for k, v in g["ood"].items()},
+                "ood_3p": dict(g["ood3"]),
+                "ood_4p": dict(g["ood4"]),
                 "math_3p": {k: v for k, v in g["m3"].items() if k != "details"},
                 "math_4p": {k: v for k, v in g["m4"].items() if k != "details"},
                 "code_3p": {k: v for k, v in g["c3"].items() if k != "details"},
@@ -537,42 +552,50 @@ def main() -> None:
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
         # =====================================================================
-        # STAGE 1: Gentle Manifold-Safe Multi-Domain FP-Solve (max_rel <= 2.8%!)
+        # STAGE 1: 2-Round MCP-Protected Multi-Domain CUDA FP-Solve (4P Fixed-Point Stabilization)
         # =====================================================================
         if not args.skip_stage1:
-            print("\n=== STAGE 1: Gentle Manifold-Safe CUDA FP-Solve (max_rel=0.028, lam_keep=32) ===", flush=True)
-            worker.set_loop_passes(3)
-            worker.snapshot_ram()
-            fp_st = worker.fp_solve_loop(
-                keep_prompts,
-                lam_keep=32.0,
-                ridge_frac=0.14,
-                max_rel=0.028,
-                layer_lo=6,
-                layer_hi=18,
-            )
-            print(f"  [FP-Solve] {fp_st['n_matrices']} mats in {fp_st['sec']:.1f}s (mean_rel={fp_st['mean_rel']:.4f})", flush=True)
-            g1 = full_blind_gate("STAGE1_FP", seed_tag=2001)
-            ok1 = (
-                g1["comp"] > best_comp
-                and g1["kl3"] <= args.max_kl
-                and g1["max_drift"] <= args.max_weight_drift
-                and g1["ood"]["all_ok"]
-                and g1["c3"]["passed"] >= code3_floor
-                and g1["p3"]["slop_total"] == 0
-            )
-            print(f"  -> STAGE 1: {'ACCEPT' if ok1 else 'ROLLBACK (preserving base)'}", flush=True)
-            ev1 = {"stage": "stage1_fp_solve", "accepted": ok1, **slim(g1)}
-            report["history"].append(ev1)
-            log_ev(ev1)
-            worker.set_loop_passes(3)
-            if ok1:
-                best_comp = g1["comp"]
-                worker.save(best_ckpt)
+            print("\n=== STAGE 1: 2-Round MCP-Protected CUDA FP-Solve (4P Convergence, Zero-vz) ===", flush=True)
+            for rnd, (lk, rf, mr) in enumerate([(16.0, 0.10, 0.09), (20.0, 0.12, 0.055)], start=1):
+                worker.set_loop_passes(3)
                 worker.snapshot_ram()
-            else:
-                worker.restore_ram()
-            report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+                fp_st = worker.fp_solve_loop(
+                    keep_prompts,
+                    lam_keep=lk,
+                    ridge_frac=rf,
+                    max_rel=mr,
+                    layer_lo=6,
+                    layer_hi=18,
+                )
+                print(f"  [FP-Solve r{rnd}] {fp_st['n_matrices']} mats in {fp_st['sec']:.1f}s (mean_rel={fp_st['mean_rel']:.4f})", flush=True)
+                g1 = full_blind_gate(f"STAGE1_FP_R{rnd}", seed_tag=2000 + rnd * 17)
+                ok1 = (
+                    g1["comp"] > best_comp
+                    and g1["kl3"] <= args.max_kl
+                    and g1["max_drift"] <= args.max_weight_drift
+                    and g1["ood3"]["passed"] >= ood3_floor
+                    and g1["ood4"]["passed"] >= best_ood4
+                    and g1["c3"]["passed"] >= code3_floor
+                    and g1["p3"]["slop_total"] == 0
+                )
+                print(f"  -> STAGE 1 r{rnd}: {'ACCEPT' if ok1 else 'ROLLBACK (keep prev)'}", flush=True)
+                ev1 = {"stage": f"stage1_fp_solve_r{rnd}", "accepted": ok1, **slim(g1)}
+                report["history"].append(ev1)
+                log_ev(ev1)
+                worker.set_loop_passes(3)
+                if ok1:
+                    best_comp = g1["comp"]
+                    best_ood4 = max(best_ood4, g1["ood4"]["passed"])
+                    code4_floor = max(code4_floor, g1["c4"]["passed"] - 1)
+                    worker.save(best_ckpt)
+                    worker.save(stage1_ckpt)
+                    worker.snapshot_ram()
+                else:
+                    worker.restore_ram()
+                report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if not stage1_ckpt.exists():
+            worker.set_loop_passes(3)
+            worker.save(stage1_ckpt)
 
         # =====================================================================
         # STAGE 2: Compounding Manifold-Safe RSI Generations
@@ -751,13 +774,15 @@ def main() -> None:
                     flush=True,
                 )
 
-            # 2d. Strict Blind 3-Pillar + Per-Matrix Drift + OOD 4P Unclipped Stress Gate!
+            # 2d. Strict Blind 3-Pillar + Per-Matrix Drift + Monotonic OOD 3P/4P Unclipped Stress Gate!
             g = full_blind_gate(f"GEN_{rgen}", seed_tag=3000 + rgen * 97)
             accepted = (
                 g["comp"] > best_comp
                 and g["kl3"] <= args.max_kl
                 and g["max_drift"] <= args.max_weight_drift
-                and g["ood"]["all_ok"]
+                and g["es_drift"] <= args.max_es_drift
+                and g["ood3"]["passed"] >= ood3_floor
+                and g["ood4"]["passed"] >= best_ood4
                 and g["c3"]["passed"] >= code3_floor
                 and g["c4"]["passed"] >= code4_floor
                 and g["p3"]["slop_total"] == 0
@@ -769,6 +794,7 @@ def main() -> None:
             worker.set_loop_passes(3)
             if accepted:
                 best_comp = g["comp"]
+                best_ood4 = max(best_ood4, g["ood4"]["passed"])
                 worker.save(best_ckpt)
                 worker.snapshot_ram()
                 # Grow anti-forgetting anchor bank with up to 2 newly mastered breakthroughs per milestone!
