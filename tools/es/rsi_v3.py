@@ -381,8 +381,8 @@ def eval_prose(worker: SquidlingEsWorker, tasks: list[ProseTask], *, passes: int
         rewards.append(g.reward)
         passed += int(g.passed)
         slop_total += g.slop_hits
-        cvs.append(g.burstiness_cv)
-        details.append({"id": t.id, "reward": g.reward, "passed": g.passed, "slop": g.slop_hits, "cv": g.burstiness_cv, "content": txt})
+        cvs.append(g.cv_rhythm)
+        details.append({"id": t.id, "reward": g.reward, "passed": g.passed, "slop": g.slop_hits, "cv": g.cv_rhythm, "content": txt})
     return {
         "passes": passes,
         "pass_rate": passed / max(1, len(tasks)),
