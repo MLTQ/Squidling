@@ -243,9 +243,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          cat > release-notes.md <<EOF
-          ## Squidling ${TAG} — Linux x86_64 Release Binaries
+          cat > release-notes.md <<'EOF'
+          ## Squidling __TAG__ — Linux x86_64 Release Binaries
 
           Prebuilt Linux x86_64 binaries for **Squidling** with **Manifold-Safe RSI v3** support, `LoopDelta-TQ` 3-bit looped KV compression, Adaptive Markov Tree Speculation (`--spec-tree`), Multi-GPU Split-Attention Sidecar (`--kv-sidecar`), Modality Bus, and the native Qt6 desktop loader.
 
@@ -254,37 +255,39 @@ jobs:
           - **Base Model (~20.2 GB):** [satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine)
 
           ### Downloads
-          - \`squidling-${TAG}-linux-x86_64-sm_89.tar.gz\` — **RTX 4090 / Ada Lovelace** (\`sm_89\` + \`sm_75\` sidecar)
-          - \`squidling-${TAG}-linux-x86_64-sm_120a.tar.gz\` — **RTX 5090 / Blackwell** (\`sm_120a\` + \`sm_75\` sidecar)
+          - `squidling-__TAG__-linux-x86_64-sm_89.tar.gz` — **RTX 4090 / Ada Lovelace** (`sm_89` + `sm_75` sidecar)
+          - `squidling-__TAG__-linux-x86_64-sm_120a.tar.gz` — **RTX 5090 / Blackwell** (`sm_120a` + `sm_75` sidecar)
 
           Each archive includes:
-          - \`bin/ingine-serve\`, \`bin/ingine-bench\`, \`bin/ingine-validate\`, \`bin/squidling-es\`
-          - \`bin/squidling\` (portable Qt6 Quick desktop loader)
-          - \`lib/\` bundled CUDA 13.4 runtime libraries (\`libcudart\`, \`libcublas\`, \`libcublasLt\`, \`libcusolver\`, \`libcusparse\`, \`libnvJitLink\`) wired with \`\$ORIGIN/../lib\` RPATH — requires only an NVIDIA driver >= 580, no local CUDA toolkit install needed.
+          - `bin/ingine-serve`, `bin/ingine-bench`, `bin/ingine-validate`, `bin/squidling-es`
+          - `bin/squidling` (portable Qt6 Quick desktop loader)
+          - `lib/` bundled CUDA 13.4 runtime libraries (`libcudart`, `libcublas`, `libcublasLt`, `libcusolver`, `libcusparse`, `libnvJitLink`) wired with `$ORIGIN/../lib` RPATH — requires only an NVIDIA driver >= 580, no local CUDA toolkit install needed.
 
           ### Quick Start
-          \`\`\`bash
-          tar -xzf squidling-${TAG}-linux-x86_64-sm_89.tar.gz
-          cd squidling-${TAG}-linux-x86_64-sm_89
+          ```bash
+          tar -xzf squidling-__TAG__-linux-x86_64-sm_89.tar.gz
+          cd squidling-__TAG__-linux-x86_64-sm_89
 
           huggingface-cli download satellitedown/Inkling-2-Mini-abliterated-ingine --local-dir models/Inkling-2-Mini
           huggingface-cli download Multiqueue/Squidling-RSIv3 --local-dir es_runs/rsi_v3
 
-          CUDA_DEVICE_ORDER=PCI_BUS_ID ./bin/ingine-serve \\
-            --model-dir models/Inkling-2-Mini \\
-            --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \\
-            --es-weights es_runs/rsi_v3/squidling_rsi_v3_best.safetensors \\
-            --loop-passes 3 --engine --dense-fp8 --kv-loopdelta \\
-            --embed-cpu --experts-fp4 4 --prefill-chunk 1024 --draft-ctx 8192 \\
+          CUDA_DEVICE_ORDER=PCI_BUS_ID ./bin/ingine-serve \
+            --model-dir models/Inkling-2-Mini \
+            --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \
+            --es-weights es_runs/rsi_v3/squidling_rsi_v3_best.safetensors \
+            --loop-passes 3 --engine --dense-fp8 --kv-loopdelta \
+            --embed-cpu --experts-fp4 4 --prefill-chunk 1024 --draft-ctx 8192 \
             --spec --spec-tree --max-ctx 131072 --host 127.0.0.1 --port 8003
-          \`\`\`
+          ```
           EOF
+          sed -i "s/__TAG__/${TAG}/g" release-notes.md
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --notes-file release-notes.md
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* -R "$REPO" --clobber
+            gh release edit "$TAG" -R "$REPO" --notes-file release-notes.md
           else
             gh release create "$TAG" release-assets/* \
+              -R "$REPO" \
               --title "Squidling ${TAG}" \
               --notes-file release-notes.md
           fi
