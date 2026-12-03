@@ -1,0 +1,38 @@
+{
+  "repo": "Multiqueue/Squidling-RSIv3",
+  "revision": "b00916f9e5e43ff9a84d40f77b1d1366760cd906",
+  "files": {
+    "LICENSE": {
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "size": 11357
+    },
+    "NOTICE": {
+      "sha256": "db6ef66df710453778b7ea9a43a9b852999de467661ac701cc7165c72a8bb74e",
+      "size": 5637
+    },
+    "README.md": {
+      "sha256": "511776c9d41189921bc619d874e201c32a2a73ad8ca9dfb0a8d7200cda631f49",
+      "size": 8584
+    },
+    "SHA256SUMS": {
+      "sha256": "032953ae51ad22546ccc288c9c894016e190f3317538c64da24ac43723ad6153",
+      "size": 567
+    },
+    "rsi_v3_log.jsonl": {
+      "sha256": "02af3e8a71a2a2f0bd2ba5b2bb753c4e6cf9302f2c7e6e479eab416be89f104b",
+      "size": 49950
+    },
+    "rsi_v3_report.json": {
+      "sha256": "5c36228d0adb07196b446170050743839da5eeac6ec2421e78eb1b320b53cc07",
+      "size": 75031
+    },
+    "squidling_rsi_v3_best.safetensors": {
+      "sha256": "7fbd396bc876f8971ac94296b99bcd58922657918de944df13c74e3a40d8472c",
+      "size": 821503632
+    },
+    "train.log": {
+      "sha256": "49d4e523e6f392a75fc8df5a33e6c3e0cb7fd6cf4958257c47d70200e7b5823f",
+      "size": 11947
+    }
+  }
+}

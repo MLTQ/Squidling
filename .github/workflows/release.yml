@@ -1,0 +1,290 @@
+name: Build Linux Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for manual test build (e.g. v0.3.0-rsiv3-rc1)'
+        required: false
+        default: 'dev'
+
+permissions:
+  contents: write
+
+env:
+  CUDA_VERSION: '13.4.92'
+  CMAKE_VERSION: '4.4.4'
+  NINJA_VERSION: '1.13.2'
+  CUDA_PACKAGES: >-
+    nvidia-cuda-nvcc==13.4.92
+    nvidia-cuda-crt==13.4.92
+    nvidia-nvvm==13.4.92
+    nvidia-cuda-runtime==13.4.92
+    nvidia-cuda-cccl==13.3.4.3.1
+    nvidia-nvtx==13.4.92
+    nvidia-cublas==13.8.0.4
+    nvidia-cusolver==12.3.5.3
+    nvidia-cusparse==12.8.6.72
+    nvidia-nvjitlink==13.4.92
+
+jobs:
+  build:
+    name: Linux x86_64 (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: '89'
+            label: 'sm_89'
+            gpu: 'RTX 4090 / Ada Lovelace'
+          - arch: '120a'
+            label: 'sm_120a'
+            gpu: 'RTX 5090 / Blackwell'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version label
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.version }}" && "${{ inputs.version }}" != "dev" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="dev-${GITHUB_SHA::8}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "archive=squidling-${VER}-linux-x86_64-${{ matrix.label }}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Qt6 and packaging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qmake6 qt6-base-dev qt6-declarative-dev libgl-dev patchelf pigz
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Cache private CUDA 13.4 toolkit and CMake/Ninja
+        id: cuda-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .tools
+            .cuda-toolkit
+          key: cuda-${{ env.CUDA_VERSION }}-cmake-${{ env.CMAKE_VERSION }}-v1
+
+      - name: Setup private CUDA 13.4 toolkit and build tools
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        run: |
+          uv venv --python 3.12 .tools/venv
+          uv pip install --python .tools/venv/bin/python \
+            "cmake==${CMAKE_VERSION}" "ninja==${NINJA_VERSION}"
+          uv pip install --python .tools/venv/bin/python \
+            --target .cuda-toolkit --no-deps ${CUDA_PACKAGES}
+
+      - name: Prepare CUDA toolkit symlinks
+        run: |
+          CUDA_HOME="$PWD/.cuda-toolkit/nvidia/cu13"
+          ln -sfn lib "$CUDA_HOME/lib64"
+          ln -sfn libcudart.so.13 "$CUDA_HOME/lib/libcudart.so"
+          ln -sfn libcublas.so.13 "$CUDA_HOME/lib/libcublas.so"
+          ln -sfn libcublasLt.so.13 "$CUDA_HOME/lib/libcublasLt.so"
+          ln -sfn libcusolver.so.12 "$CUDA_HOME/lib/libcusolver.so"
+          ln -sfn libcusparse.so.12 "$CUDA_HOME/lib/libcusparse.so"
+          ln -sfn libnvJitLink.so.13 "$CUDA_HOME/lib/libnvJitLink.so"
+          "$CUDA_HOME/bin/nvcc" --version
+
+      - name: Configure and build native CUDA binaries (${{ matrix.label }})
+        run: |
+          CUDA_HOME="$PWD/.cuda-toolkit/nvidia/cu13"
+          CMAKE="$PWD/.tools/venv/bin/cmake"
+          NINJA="$PWD/.tools/venv/bin/ninja"
+          "$CMAKE" -S native -B native/build-release -G Ninja \
+            -DCMAKE_MAKE_PROGRAM="$NINJA" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.arch }}" \
+            -DINGINE_BUILD_APPS=ON \
+            -DINGINE_BUILD_TESTS=OFF \
+            -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
+            -DCUDAToolkit_ROOT="$CUDA_HOME" \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib' \
+            -DCMAKE_EXE_LINKER_FLAGS='-Wl,--disable-new-dtags'
+          # Limit parallelism to 2 so heavy nvcc template TUs stay well within 16 GB runner RAM.
+          "$CMAKE" --build native/build-release \
+            --target ingine-serve ingine-bench ingine-validate squidling-es \
+            --parallel 2
+
+      - name: Build portable Qt6 desktop app
+        run: |
+          mkdir -p desktop/build-release
+          cd desktop/build-release
+          qmake6 CONFIG+=portable ../squidling.pro
+          make -j"$(nproc)"
+
+      - name: Stage and verify release archive
+        run: |
+          CUDA_LIB="$PWD/.cuda-toolkit/nvidia/cu13/lib"
+          STAGE="$PWD/dist/${{ steps.meta.outputs.archive }}"
+          mkdir -p "$STAGE/bin" "$STAGE/lib"
+
+          cp -a native/build-release/apps/serve/ingine-serve "$STAGE/bin/"
+          cp -a native/build-release/apps/bench/ingine-bench "$STAGE/bin/"
+          cp -a native/build-release/apps/validate/ingine-validate "$STAGE/bin/"
+          cp -a native/build-release/apps/es/squidling-es "$STAGE/bin/"
+          cp -a desktop/build-release/squidling "$STAGE/bin/"
+
+          for so in \
+            libcudart.so.13 \
+            libcublas.so.13 \
+            libcublasLt.so.13 \
+            libcusolver.so.12 \
+            libcusparse.so.12 \
+            libnvJitLink.so.13; do
+            cp -L "$CUDA_LIB/$so" "$STAGE/lib/$so"
+            chmod 755 "$STAGE/lib/$so"
+            patchelf --force-rpath --set-rpath '$ORIGIN' "$STAGE/lib/$so"
+          done
+
+          cp -a LICENSE NOTICE README.md "$STAGE/"
+          cat > "$STAGE/RELEASE_USAGE.md" <<'EOF'
+          # Squidling Linux x86_64 Release (${{ matrix.label }} — ${{ matrix.gpu }})
+
+          ## Contents
+          - `bin/ingine-serve`    — OpenAI-compatible inference server (`--es-weights`, `--kv-loopdelta`, `--kv-sidecar`, `--spec-tree`)
+          - `bin/ingine-bench`    — End-to-end latency, throughput & needle-in-a-haystack benchmark
+          - `bin/ingine-validate` — Golden logit validation against BF16 reference
+          - `bin/squidling-es`    — Zero-backprop Evolution Strategies / FP-Solve trainer worker
+          - `bin/squidling`       — Native Qt6 Quick desktop loader, telemetry oscilloscope & affect lab (requires system Qt6 Quick packages)
+          - `lib/*.so*`           — Bundled CUDA 13.4 runtime shared libraries (loaded automatically via `$ORIGIN/../lib` RPATH)
+
+          ## Requirements
+          - Linux x86_64 with NVIDIA driver >= 580 (CUDA 13 driver)
+          - GPU: ${{ matrix.gpu }} (`${{ matrix.label }}`)
+          - Optional Qt6 runtime libraries for `bin/squidling` (not required for CLI binaries)
+
+          ## Quick Start with Squidling RSI v3
+          1. Download base Inkling-2-Mini (~20.2 GB):
+             `huggingface-cli download satellitedown/Inkling-2-Mini-abliterated-ingine --local-dir models/Inkling-2-Mini`
+          2. Download Squidling RSI v3 overlay (~821 MB):
+             `huggingface-cli download Multiqueue/Squidling-RSIv3 --local-dir es_runs/rsi_v3`
+          3. Start server:
+             ```bash
+             CUDA_DEVICE_ORDER=PCI_BUS_ID ./bin/ingine-serve \
+               --model-dir models/Inkling-2-Mini \
+               --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \
+               --es-weights es_runs/rsi_v3/squidling_rsi_v3_best.safetensors \
+               --loop-passes 3 --engine --dense-fp8 --kv-loopdelta \
+               --embed-cpu --experts-fp4 4 --prefill-chunk 1024 --draft-ctx 8192 \
+               --spec --spec-tree --max-ctx 131072 --host 127.0.0.1 --port 8003
+             ```
+          EOF
+
+          echo "=== Verifying dynamic linking ==="
+          for b in ingine-serve ingine-bench ingine-validate squidling-es; do
+            echo "--- ldd $b ---"
+            ldd "$STAGE/bin/$b"
+            if ldd "$STAGE/bin/$b" | grep -q "not found"; then
+              echo "ERROR: missing shared library in $b" >&2
+              exit 1
+            fi
+          done
+
+          echo "=== Smoke-testing CLI binaries (no GPU required for --help) ==="
+          "$STAGE/bin/ingine-serve" --help >/dev/null
+          "$STAGE/bin/ingine-bench" --help >/dev/null
+          "$STAGE/bin/squidling-es" --help >/dev/null
+          file "$STAGE/bin/"*
+
+          (cd "$STAGE" && find bin lib -maxdepth 2 -type f | sort | xargs sha256sum > SHA256SUMS)
+
+          mkdir -p "$PWD/out"
+          tar -C "$PWD/dist" --use-compress-program="pigz -6" \
+            -cf "$PWD/out/${{ steps.meta.outputs.archive }}.tar.gz" \
+            "${{ steps.meta.outputs.archive }}"
+          (cd "$PWD/out" && sha256sum "${{ steps.meta.outputs.archive }}.tar.gz" > "${{ steps.meta.outputs.archive }}.tar.gz.sha256")
+          ls -lh "$PWD/out"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: out/*
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cd release-assets
+          cat *.sha256 | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## Squidling ${TAG} — Linux x86_64 Release Binaries
+
+          Prebuilt Linux x86_64 binaries for **Squidling** with **Manifold-Safe RSI v3** support, `LoopDelta-TQ` 3-bit looped KV compression, Adaptive Markov Tree Speculation (`--spec-tree`), Multi-GPU Split-Attention Sidecar (`--kv-sidecar`), Modality Bus, and the native Qt6 desktop loader.
+
+          ### Model Weights (Hugging Face)
+          - **RSI v3 Overlay (~821 MB):** [Multiqueue/Squidling-RSIv3](https://huggingface.co/Multiqueue/Squidling-RSIv3) (`squidling_rsi_v3_best.safetensors`)
+          - **Base Model (~20.2 GB):** [satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine)
+
+          ### Downloads
+          - \`squidling-${TAG}-linux-x86_64-sm_89.tar.gz\` — **RTX 4090 / Ada Lovelace** (\`sm_89\` + \`sm_75\` sidecar)
+          - \`squidling-${TAG}-linux-x86_64-sm_120a.tar.gz\` — **RTX 5090 / Blackwell** (\`sm_120a\` + \`sm_75\` sidecar)
+
+          Each archive includes:
+          - \`bin/ingine-serve\`, \`bin/ingine-bench\`, \`bin/ingine-validate\`, \`bin/squidling-es\`
+          - \`bin/squidling\` (portable Qt6 Quick desktop loader)
+          - \`lib/\` bundled CUDA 13.4 runtime libraries (\`libcudart\`, \`libcublas\`, \`libcublasLt\`, \`libcusolver\`, \`libcusparse\`, \`libnvJitLink\`) wired with \`\$ORIGIN/../lib\` RPATH — requires only an NVIDIA driver >= 580, no local CUDA toolkit install needed.
+
+          ### Quick Start
+          \`\`\`bash
+          tar -xzf squidling-${TAG}-linux-x86_64-sm_89.tar.gz
+          cd squidling-${TAG}-linux-x86_64-sm_89
+
+          huggingface-cli download satellitedown/Inkling-2-Mini-abliterated-ingine --local-dir models/Inkling-2-Mini
+          huggingface-cli download Multiqueue/Squidling-RSIv3 --local-dir es_runs/rsi_v3
+
+          CUDA_DEVICE_ORDER=PCI_BUS_ID ./bin/ingine-serve \\
+            --model-dir models/Inkling-2-Mini \\
+            --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \\
+            --es-weights es_runs/rsi_v3/squidling_rsi_v3_best.safetensors \\
+            --loop-passes 3 --engine --dense-fp8 --kv-loopdelta \\
+            --embed-cpu --experts-fp4 4 --prefill-chunk 1024 --draft-ctx 8192 \\
+            --spec --spec-tree --max-ctx 131072 --host 127.0.0.1 --port 8003
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Squidling ${TAG}" \
+              --notes-file release-notes.md
+          fi

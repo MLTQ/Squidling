@@ -224,11 +224,39 @@ For a concise, zero-browser, instrument-grade local daemon loader, Squidling shi
 
 ## Quick Start
 
-### Requirements
+### Prebuilt Linux Binaries & Squidling RSI v3 Weights
+
+Prebuilt Linux x86_64 release archives (bundling `ingine-serve`, `ingine-bench`, `ingine-validate`, `squidling-es`, the portable Qt6 `squidling` desktop app, and CUDA 13.4 runtime shared libraries — no local CUDA toolkit required) are built automatically on [GitHub Releases](https://github.com/MLTQ/Squidling/releases):
+
+- **RTX 4090 / Ada Lovelace (`sm_89`):** `squidling-<tag>-linux-x86_64-sm_89.tar.gz`
+- **RTX 5090 / Blackwell (`sm_120a`):** `squidling-<tag>-linux-x86_64-sm_120a.tar.gz`
+
+The latest **Manifold-Safe RSI v3** overlay (`squidling_rsi_v3_best.safetensors`, 821.5 MB) is published on Hugging Face at **[Multiqueue/Squidling-RSIv3](https://huggingface.co/Multiqueue/Squidling-RSIv3)**:
+
+```bash
+# 1. Extract the release tarball matching your GPU (sm_89 or sm_120a)
+tar -xzf squidling-v0.3.0-rsiv3-linux-x86_64-sm_89.tar.gz
+cd squidling-v0.3.0-rsiv3-linux-x86_64-sm_89
+
+# 2. Download base Inkling-2-Mini (~20.2 GB) and the RSI v3 overlay (~821 MB)
+huggingface-cli download satellitedown/Inkling-2-Mini-abliterated-ingine --local-dir models/Inkling-2-Mini
+huggingface-cli download Multiqueue/Squidling-RSIv3 --local-dir es_runs/rsi_v3
+
+# 3. Serve with RSI v3 overlay (3-pass; pass --loop-passes 4 for deep-loop reasoning)
+CUDA_DEVICE_ORDER=PCI_BUS_ID ./bin/ingine-serve \
+  --model-dir models/Inkling-2-Mini \
+  --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \
+  --es-weights es_runs/rsi_v3/squidling_rsi_v3_best.safetensors \
+  --loop-passes 3 --engine --dense-fp8 --kv-loopdelta \
+  --embed-cpu --experts-fp4 4 --prefill-chunk 1024 --draft-ctx 8192 \
+  --spec --spec-tree --max-ctx 131072 --host 127.0.0.1 --port 8003
+```
+
+### Requirements (Building from Source)
 - Linux x86_64, NVIDIA driver for CUDA 13+, CUDA Toolkit 13.x (`nvcc`), CMake 3.28+, Ninja, GCC 12–16 (C++20).
 - **Primary GPU:** RTX 4090 (`sm_89`, 24 GB) or RTX 5090 (`sm_120a`, 32 GB).
 - **Optional Sidecar GPU (`--kv-sidecar`):** Any secondary CUDA GPU with `sm_75+` (tested on RTX 2070 SUPER 8 GB).
-- **Model weights:** Download [satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine) (~20.2 GB) into `models/Inkling-2-Mini/` (e.g., via `scripts/download_model.py`).
+- **Model weights:** Download [satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine) (~20.2 GB) into `models/Inkling-2-Mini/` (e.g., via `scripts/download_model.py`), plus optional RSI v3 overlay from [Multiqueue/Squidling-RSIv3](https://huggingface.co/Multiqueue/Squidling-RSIv3).
 
 ### Build
 ```bash
