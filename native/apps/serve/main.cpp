@@ -65,18 +65,22 @@ ingine::model::Sampling generation_defaults(const std::filesystem::path& model_d
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir, host = "127.0.0.1", ablation, es_weights, backend = "fast", model_id, log_level = "INFO",
-              tap_socket, steering;
+  std::string model_dir, host = "127.0.0.1", ablation, es_weights, experts_quant, backend = "fast", model_id,
+              log_level = "INFO", tap_socket, steering, audio_adapter, audio_encoder;
   double steering_strength = 0.0;
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1, prefill_chunk = 3072,
       draft_ctx = 65536, experts_fp4 = 0, loop_passes = 3;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false,
-       kv_sidecar = false, embed_cpu = false, spec = false, spec_tree = false, no_vision = false;
+       kv_sidecar = false, embed_cpu = false, spec = false, spec_tree = false, no_vision = false,
+       start_unloaded = false, auto_load = false, no_repeat_guard = false;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   double spec_threshold = 0.8, fake_delay = 0.02;
   // sampling defaults; negative: from generation_config.json
   double temperature = -1, top_p = -1;
   int top_k = -1;
+  double repetition_penalty = 1.0, frequency_penalty = 0.0, presence_penalty = 0.0;
+  double dry_multiplier = 0.0, dry_base = 1.75;
+  int dry_allowed_length = 2;
 
   ingine::serve::ArgParser ap("ingine-serve", "OpenAI-compatible chat completions server for ingine.");
   ap.option("--model-dir", "", "checkpoint dir (tokenizer + chat template)", &model_dir, {}, true);
@@ -94,6 +98,9 @@ int main(int argc, char** argv) {
   ap.option("--steering", "", "optional initial affect/concept steering vector (.safetensors)", &steering);
   ap.option("--steering-strength", "", "initial signed steering strength (0 = off; live hot-swap via POST /v1/steering)",
             &steering_strength);
+  ap.option("--audio-adapter", "", "optional initial L5 Modality Bus Ridge adapter (.safetensors)", &audio_adapter);
+  ap.option("--audio-encoder", "", "optional frozen Whisper encoder (.safetensors; auto-discovered from HF cache)",
+            &audio_encoder);
   ap.option("--max-ctx", "", "positions held by the full-attention caches", &max_ctx);
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
   ap.flag("--dense-fp8", "FP8 E4M3 dense projections and head (row scales)", &dense_fp8);
@@ -112,6 +119,8 @@ int main(int argc, char** argv) {
           &embed_cpu);
   ap.option("--experts-fp4", "", "Requantize N of the 4 MXFP8 MoE layers (L20..23) to NVFP4 on load (0..4; saves up to 1.91 GB)",
             &experts_fp4);
+  ap.option("--experts-quant", "", "Compressed MoE experts pack (.safetensors with VQ2/OQ3/NVFP4 per-layer overrides)",
+            &experts_quant);
   ap.option("--prefill-chunk", "", "Tokens per prefill chunk (default 3072; 1024 saves ~0.75 GB VRAM)", &prefill_chunk);
   ap.option("--draft-ctx", "", "Max global ring slots for DSpark drafter (default 65536; 8192 saves ~0.24 GB)",
             &draft_ctx);
@@ -123,6 +132,12 @@ int main(int argc, char** argv) {
             &park_mb);
   ap.flag("--no-vision", "text only: do not load the vision tower (saves 0.6 GB) and reject requests with images",
           &no_vision);
+  ap.flag("--start-unloaded",
+          "start the HTTP server with 0 B GPU VRAM allocated; summon on demand via POST /v1/load or \"load\": true",
+          &start_unloaded);
+  ap.flag("--auto-load",
+          "automatically load the model when POST /v1/chat/completions arrives while unloaded",
+          &auto_load);
   ap.option("--image-max-tokens", "",
             "tokens of one image (one per 40x40 pixels); a larger image is reduced to fit (at most 10609)",
             &image_max_tokens);
@@ -139,6 +154,15 @@ int main(int argc, char** argv) {
   ap.option("--top-p", "", "top_p of requests that omit it (default: generation_config.json, else 1)", &top_p);
   ap.option("--top-k", "", "top_k of requests that omit it, 0 = off (default: generation_config.json, else 0)",
             &top_k);
+  ap.option("--repetition-penalty", "", "default repetition_penalty in (0, 2] (1.0 = off)", &repetition_penalty);
+  ap.option("--frequency-penalty", "", "default OpenAI frequency_penalty in [-2, 2] (0.0 = off)", &frequency_penalty);
+  ap.option("--presence-penalty", "", "default OpenAI presence_penalty in [-2, 2] (0.0 = off)", &presence_penalty);
+  ap.option("--dry-multiplier", "", "default DRY sequence anti-repetition multiplier in [0, 10] (0.0 = off)",
+            &dry_multiplier);
+  ap.option("--dry-base", "", "default DRY exponential base in [1, 4] (default 1.75)", &dry_base);
+  ap.option("--dry-allowed-length", "", "default DRY allowed repeat length >= 1 (default 2)", &dry_allowed_length);
+  ap.flag("--no-repeat-guard", "disable automatic repetition-loop detection, DRY escape, and hard-stop failsafe",
+          &no_repeat_guard);
   ap.parse(argc, argv);
   if (image_max_tokens < 1 || image_max_tokens > ingine::image::MAX_TOKENS || max_images < 0 || max_image_tokens < 0) {
     std::cerr << "ingine-serve: error: --image-max-tokens must be in [1, " << ingine::image::MAX_TOKENS
@@ -147,6 +171,12 @@ int main(int argc, char** argv) {
   }
   if (temperature > 2 || top_p == 0 || top_p > 1) {
     std::cerr << "ingine-serve: error: --temperature must be in [0, 2] and --top-p in (0, 1]\n";
+    return 2;
+  }
+  if (repetition_penalty <= 0 || repetition_penalty > 2 || frequency_penalty < -2 || frequency_penalty > 2 ||
+      presence_penalty < -2 || presence_penalty > 2 || dry_multiplier < 0 || dry_multiplier > 10 || dry_base < 1 ||
+      dry_base > 4 || dry_allowed_length < 1 || dry_allowed_length > 64) {
+    std::cerr << "ingine-serve: error: invalid penalty or DRY default parameter range\n";
     return 2;
   }
 
@@ -163,7 +193,7 @@ int main(int argc, char** argv) {
     if (fake) {
       generator = std::make_unique<ingine::engine::FakeGenerator>(
           fmt.tokenizer(), "Inkling-2-Mini-fake", tokenizer_max_length(model_dir), ingine::engine::FakeGenerator::Responder{},
-          fake_delay);
+          fake_delay, start_unloaded);
     } else {
 #ifdef INGINE_WITH_MODEL
       ingine::model::RuntimeOptions options;
@@ -181,6 +211,7 @@ int main(int argc, char** argv) {
       options.kv_sidecar = kv_sidecar;
       options.embed_cpu = embed_cpu;
       options.experts_fp4 = experts_fp4;
+      options.experts_quant = experts_quant;
       options.spec = spec;
       options.spec_tree = spec_tree;
       options.spec_threshold = float(spec_threshold);
@@ -189,6 +220,9 @@ int main(int argc, char** argv) {
       options.tap_socket = tap_socket;
       options.steering = steering;
       options.steering_strength = float(steering_strength);
+      options.audio_adapter = audio_adapter;
+      options.audio_encoder = audio_encoder;
+      options.start_unloaded = start_unloaded;
       generator = ingine::model::make_generator(options);
 #else
       log.critical("--engine: this ingine-serve was built without ingine_model (src/model)");
@@ -204,12 +238,22 @@ int main(int argc, char** argv) {
     if (temperature >= 0) server_options.sampling.temperature = float(temperature);
     if (top_p >= 0) server_options.sampling.top_p = float(top_p);
     if (top_k >= 0) server_options.sampling.top_k = top_k;
+    server_options.sampling.repetition_penalty = float(repetition_penalty);
+    server_options.sampling.frequency_penalty = float(frequency_penalty);
+    server_options.sampling.presence_penalty = float(presence_penalty);
+    server_options.sampling.dry_multiplier = float(dry_multiplier);
+    server_options.sampling.dry_base = float(dry_base);
+    server_options.sampling.dry_allowed_length = dry_allowed_length;
+    server_options.sampling.repeat_guard = !no_repeat_guard;
     server_options.images.enabled = !no_vision;
     server_options.images.limits.max_tokens = image_max_tokens;
     server_options.images.max_images = max_images;
     server_options.images.max_total_tokens = max_image_tokens;
-    log.info("default sampling: temperature {} top_p {} top_k {}", server_options.sampling.temperature,
-             server_options.sampling.top_p, server_options.sampling.top_k);
+    server_options.auto_load = auto_load;
+    log.info("default sampling: temperature {} top_p {} top_k {} rep_pen {} dry {} repeat_guard {}",
+             server_options.sampling.temperature, server_options.sampling.top_p, server_options.sampling.top_k,
+             server_options.sampling.repetition_penalty, server_options.sampling.dry_multiplier,
+             server_options.sampling.repeat_guard ? "on" : "off");
     ingine::serve::ChatServer server(*generator, fmt, server_options);
     if (!server.bind(host, port)) {
       log.critical("cannot bind {}:{}", host, port);
@@ -224,6 +268,10 @@ int main(int argc, char** argv) {
                                                   image_max_tokens, max_images, max_image_tokens)
                                     : std::string("off"));
     if (!tap_socket.empty()) log.info("tap stream: {}", tap_socket);
+    if (start_unloaded) {
+      log.info("model state: unloaded (0 B VRAM; POST /v1/load or pass \"load\": true to summon{})",
+               auto_load ? "; --auto-load enabled" : "");
+    }
     log.info("serving {} on http://{}:{}/v1", server.model_id(), host, server.port());
     bool listened = true;
     std::thread listener([&] {

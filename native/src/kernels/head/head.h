@@ -54,4 +54,12 @@ void sample_from_probs(const float* probs, int rows, int V, std::int64_t stride,
 // out[i] = uniform in [0, 1), i < n (24-bit resolution, like torch.rand for FP32).
 void uniform(int n, SamplerRng& rng, float* out, cudaStream_t stream);
 
+// In-place repetition / frequency / presence penalties on one logits row [V] given recent token IDs
+// `history[0..history_len-1]` (device int32; capped at 1024 most recent tokens).
+void apply_penalties(float* logits, int V, const std::int32_t* history, int history_len, float repetition_penalty,
+                     float frequency_penalty, float presence_penalty, cudaStream_t stream);
+
+// In-place additive sparse logit biases: logits[ids[i]] += vals[i] for i in [0, count) (distinct ids).
+void apply_logit_bias(float* logits, int V, const std::int32_t* ids, const float* vals, int count, cudaStream_t stream);
+
 }  // namespace ingine::kernels::head

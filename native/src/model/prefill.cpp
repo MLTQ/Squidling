@@ -107,7 +107,7 @@ const float* const* Prefiller::block_table(const std::vector<const float*>& bloc
 }
 
 void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, float* logits, Tensor* taps,
-                    std::span<const EmbedRows> rows, const PrefillHook* hook) {
+                    std::span<const EmbedRows> rows, const PrefillHook* hook, std::span<const LayerPatch> patches) {
   if (T < 1 || T > max_chunk_) throw std::invalid_argument("Prefiller::run: T outside 1..max_chunk");
   if (pos0 < 0 || pos0 + T > st.max_ctx)
     throw std::invalid_argument("context " + std::to_string(pos0 + T) + " exceeds max_ctx " +
@@ -187,6 +187,13 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     if (r.row < 0 || r.count < 0 || r.row + r.count > T) throw std::invalid_argument("Prefiller::run: embedding rows outside the chunk");
     pk::put_rows(r.src, r.count, B0_ + std::size_t(r.row) * H, s);
   }
+  for (const LayerPatch& pt : patches) {
+    if (pt.row < 0 || pt.count < 0 || pt.row + pt.count > T)
+      throw std::invalid_argument("Prefiller::run: patch rows outside the chunk");
+    if (pt.layer == 0 && pt.point == 0 && pt.count > 0) {
+      pk::put_rows(pt.src, pt.count, B0_ + std::size_t(pt.row) * H, s);
+    }
+  }
   int prev_v = -1;
   int tap = 0;
   const LoopPlan& plan = st.plan;
@@ -227,6 +234,31 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const float* queries = layer.attn_query.data ? f32p(layer.attn_query) : nullptr;
     const int nq = layer.attn_query.data ? layer.attn_query.ne[1] : 1;
     float* partial_out = hid != base ? hid : nullptr;
+    // Mid-layer Modality Bus injection: a patch targeting PreLayer(l) or PostLayer(l-1) triggers when
+    // entering (l, p == 0). For example, (layer=5, PostLayer) materializes B1_ right before L6 pass 0,
+    // overwrites the K placeholder rows in B1_, and lets L6 (all passes) + L7..L23 + head read it.
+    if (!patches.empty() && p == 0) {
+      bool any_here = false;
+      for (const LayerPatch& pt : patches) {
+        if (pt.count > 0 && ((pt.point == 0 && pt.layer == l && l > 0) || (pt.point == 1 && pt.layer == l - 1))) {
+          any_here = true;
+          break;
+        }
+      }
+      if (any_here) {
+        if (write != nullptr) {
+          mix({}, base, write, r_prev, w_prev, hid, nullptr, 1, nullptr, nullptr, nullptr);
+          base = hid;
+          write = nullptr;
+          partial_out = nullptr;
+        }
+        for (const LayerPatch& pt : patches) {
+          if (pt.count > 0 && ((pt.point == 0 && pt.layer == l && l > 0) || (pt.point == 1 && pt.layer == l - 1))) {
+            pk::put_rows(pt.src, pt.count, hid + std::size_t(pt.row) * H, s);
+          }
+        }
+      }
+    }
     if (msgs) {
       mix(blocks, base, write, r_prev, w_prev, partial_out, queries, nq, nullptr, nullptr, mixf_);
       pk::GateRows rows;
@@ -237,6 +269,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       mix(blocks, base, write, r_prev, w_prev, partial_out, l > 0 ? queries : nullptr, l > 0 ? nq : 1,
           f32p(layer.attn_norm_mix), xin_, nullptr);
     }
+    if (hook && hook->on_layer_in) hook->on_layer_in(v, l, p, hid, T, H, s);
     if (tap < 3 && v == plan.tap_visits[tap]) {
       if (tap_out) pk::store_tap(hid, T, tap_out + std::size_t(tap) * H, std::int64_t(NUM_TAPS) * H, s);
       ++tap;
@@ -376,7 +409,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_};
     pk::moe_route(idx_, T, work, s);
     const Experts& ex = layer.experts;
-    const pk::MoeExperts me{ex.fmt == ExpertFormat::NVFP4 ? 0 : 1, ex.w13.data, ex.w13_scale.data,
+    const pk::MoeExperts me{static_cast<int>(ex.fmt), ex.w13.data, ex.w13_scale.data,
                             f32p(ex.w13_factor), ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor)};
     pk::moe_gate_up(me, xm_, T, work, act_, s);
     pk::moe_down(me, act_, T, work, down_, s);

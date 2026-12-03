@@ -3,10 +3,12 @@ import {
   Check,
   Copy,
   Cpu,
+  Download,
   Play,
   RefreshCw,
   Square,
   Terminal,
+  Upload,
   Zap,
 } from 'lucide-react';
 import type { DeckStatus, LogLine, OverlayItem, PresetItem, ServeConfig, VramEstimate } from '../types';
@@ -32,6 +34,7 @@ export const EngineDeck: React.FC<EngineDeckProps> = ({
   const [cliPreview, setCliPreview] = useState('');
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [busy, setBusy] = useState(false);
+  const [vramBusy, setVramBusy] = useState<'load' | 'unload' | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const logRef = useRef<HTMLDivElement | null>(null);
@@ -109,8 +112,45 @@ export const EngineDeck: React.FC<EngineDeckProps> = ({
     }
   };
 
+  const handleLoad = async () => {
+    setVramBusy('load');
+    setErr(null);
+    try {
+      const r = await fetch('/api/serve/load', { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || 'Failed to load model weights');
+      onRefresh();
+    } catch (e: any) {
+      setErr(e.message || String(e));
+    } finally {
+      setVramBusy(null);
+    }
+  };
+
+  const handleUnload = async () => {
+    setVramBusy('unload');
+    setErr(null);
+    try {
+      const r = await fetch('/api/serve/unload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || 'Failed to unload model weights');
+      onRefresh();
+    } catch (e: any) {
+      setErr(e.message || String(e));
+    } finally {
+      setVramBusy(null);
+    }
+  };
+
   const running = status?.serve.managed_running ?? false;
   const healthy = status?.serve.healthy ?? false;
+  const loaded = status?.serve.loaded ?? healthy;
+  const serveState = status?.serve.state ?? (healthy ? (loaded ? 'loaded' : 'unloaded') : 'offline');
+  const transitioning = vramBusy !== null || serveState === 'loading' || serveState === 'unloading';
   const gpus = status?.gpus ?? [];
   const primaryGpu =
     gpus.find((g) => String(g.index) === draftConfig.cuda_visible_devices) ||
@@ -133,7 +173,14 @@ export const EngineDeck: React.FC<EngineDeckProps> = ({
           return (
             <button
               key={p.id}
-              onClick={() => onDraftChange({ ...draftConfig, ...p.config })}
+              onClick={() =>
+                onDraftChange({
+                  ...draftConfig,
+                  ...p.config,
+                  start_unloaded: draftConfig.start_unloaded,
+                  auto_load: draftConfig.auto_load,
+                })
+              }
               className={`deck-panel rounded-xl p-3.5 text-left transition cursor-pointer ${
                 active ? 'deck-glow-cyan border-cyan-400/60' : 'hover:border-cyan-400/35'
               }`}
@@ -161,6 +208,25 @@ export const EngineDeck: React.FC<EngineDeckProps> = ({
               </p>
             </div>
             <div className="flex items-center gap-2">
+              {healthy && (
+                loaded ? (
+                  <button
+                    onClick={handleUnload}
+                    disabled={busy || transitioning}
+                    className="px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/45 text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" /> {vramBusy === 'unload' || serveState === 'unloading' ? 'Unloading...' : 'Unload VRAM'}
+                  </button>
+                ) : (
+                  <button
+                    onClick={handleLoad}
+                    disabled={busy || transitioning}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400/55 text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" /> {vramBusy === 'load' || serveState === 'loading' ? 'Loading...' : 'Load Model'}
+                  </button>
+                )
+              )}
               {running ? (
                 <>
                   <button
@@ -350,6 +416,16 @@ export const EngineDeck: React.FC<EngineDeckProps> = ({
                 disabled: false,
               },
               { k: 'no_vision' as const, label: 'Text-Only (--no-vision)', desc: 'Saves 0.60 GB VRAM' },
+              {
+                k: 'start_unloaded' as const,
+                label: 'Start Unloaded (--start-unloaded)',
+                desc: '0 B VRAM at boot; load on demand',
+              },
+              {
+                k: 'auto_load' as const,
+                label: 'Auto-Load (--auto-load)',
+                desc: 'Load weights automatically on chat request',
+              },
             ].map((sw) => (
               <label
                 key={sw.k}
@@ -449,14 +525,26 @@ export const EngineDeck: React.FC<EngineDeckProps> = ({
             </div>
             <span
               className={`text-[10px] mono-num px-2 py-0.5 rounded border ${
-                healthy
+                healthy && loaded && !transitioning
                   ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
-                  : running
+                  : healthy && !loaded && !transitioning
+                  ? 'border-sky-400/40 bg-sky-500/15 text-sky-300'
+                  : running || transitioning
                   ? 'border-amber-400/40 bg-amber-500/15 text-amber-300'
                   : 'border-slate-700 text-slate-400'
               }`}
             >
-              {healthy ? `HEALTHY · PID ${status?.serve.pid ?? 'EXT'}` : running ? 'LOADING WEIGHTS...' : 'STOPPED'}
+              {serveState === 'loading' || vramBusy === 'load'
+                ? 'LOADING WEIGHTS...'
+                : serveState === 'unloading' || vramBusy === 'unload'
+                ? 'UNLOADING WEIGHTS...'
+                : healthy && loaded
+                ? `HEALTHY · PID ${status?.serve.pid ?? 'EXT'}`
+                : healthy && !loaded
+                ? `UNLOADED · 0 B · PID ${status?.serve.pid ?? 'EXT'}`
+                : running
+                ? 'BOOTING...'
+                : 'STOPPED'}
             </span>
           </div>
 

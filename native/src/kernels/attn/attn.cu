@@ -88,6 +88,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -1582,15 +1583,17 @@ struct Kernel {
 
 template <int M, bool FULL, int FMT>
 Kernel kernel_of() {
-    static const Kernel k = [] {
-        const KernelFn f = attn_decode_kernel<M, FULL, FMT>;
+    static std::atomic<std::uint64_t> configured_epoch{0};
+    const KernelFn f = attn_decode_kernel<M, FULL, FMT>;
+    const std::uint64_t cur = ingine::cuda_device_epoch();
+    if (configured_epoch.load(std::memory_order_acquire) != cur) {
 #if INGINE_HAS_SM90
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
 #endif
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, FMT>::BYTES)));
-        return Kernel{f, M, Smem<M, FMT>::BYTES};
-    }();
-    return k;
+        configured_epoch.store(cur, std::memory_order_release);
+    }
+    return Kernel{f, M, Smem<M, FMT>::BYTES};
 }
 
 template <bool FULL, int FMT = 0>

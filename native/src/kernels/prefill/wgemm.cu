@@ -18,6 +18,9 @@
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
 
+#include "core/device.h"
+
+#include <atomic>
 #include <cmath>
 #include <stdexcept>
 
@@ -25,7 +28,7 @@ namespace ingine::kernels::prefill {
 namespace {
 
 enum class Mode { Up, Down };
-constexpr int FMT_NVFP4 = 0, FMT_MXFP8 = 1;
+constexpr int FMT_NVFP4 = 0, FMT_MXFP8 = 1, FMT_VQ2 = 2, FMT_OQ3 = 3;
 
 constexpr int TN = 128, BK = 64;
 constexpr int AS = 3;  // activation stages (BK elements each)
@@ -33,28 +36,34 @@ constexpr int NT = 256;
 constexpr int KCH = BK / 8;  // 16-byte chunks per activation tile row
 
 __constant__ float kE2M1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+__constant__ float4 kVQ2_f4[256];
+__constant__ float kOQ3_f[8] = {-1.0f, -0.618f, -0.353f, -0.114f, 0.114f, 0.353f, 0.618f, 1.0f};
 
 template <int FMT, int K, int TM>
 struct Cfg {
-  static constexpr int CODE_ROW = FMT == FMT_NVFP4 ? K / 2 : K;  // checkpoint bytes per weight row
-  static constexpr int SCALE_ROW = FMT == FMT_NVFP4 ? K / 16 : K / 32;
-  // weight chunk: 64 code bytes per row (NVFP4 128 elements, FP8 64)
-  static constexpr int WK = FMT == FMT_NVFP4 ? 128 : 64;
+  static constexpr int CODE_ROW =
+      FMT == FMT_NVFP4 ? K / 2 : (FMT == FMT_MXFP8 ? K : (FMT == FMT_VQ2 ? K / 4 : K * 3 / 8));
+  static constexpr int SCALE_ROW = FMT == FMT_MXFP8 ? K / 32 : K / 16;
+  // weight chunk: 128 elements for sub-byte formats (NVFP4/VQ2/OQ3), 64 for MXFP8
+  static constexpr int WK = FMT == FMT_MXFP8 ? 64 : 128;
   static constexpr int R = WK / BK;  // activation steps per weight chunk
   static constexpr int KC = K / WK;  // weight chunks
   // weight slots: the chunk of step s + 1 must have landed (and be published by the barrier) at step s, when its
   // B fragments are decoded under step s's MMAs: R (WS - 1) >= AS. Small-row tiles prefetch further.
-  static constexpr int WS = TM <= 32 ? (FMT == FMT_NVFP4 ? 6 : 7) : (FMT == FMT_NVFP4 ? 3 : 4);
+  static constexpr int WS = TM <= 32 ? (FMT == FMT_MXFP8 ? 7 : 6) : (FMT == FMT_MXFP8 ? 4 : 3);
   static_assert(R * (WS - 1) >= AS);
-  static constexpr int WCODE = FMT == FMT_NVFP4 ? WK / 2 : WK;  // code bytes per row per chunk
-  static constexpr int WSTRIDE = WCODE + 16;                    // padded: fragment loads on distinct banks
+  static constexpr int WCODE =
+      FMT == FMT_NVFP4 ? WK / 2 : (FMT == FMT_MXFP8 ? WK : (FMT == FMT_VQ2 ? WK / 4 : WK * 3 / 8));
+  // Padded so 8 rows hit 8 distinct SMEM banks (48B = 12 banks is already bank-conflict-free for OQ3).
+  static constexpr int WSTRIDE = FMT == FMT_OQ3 ? WCODE : WCODE + 16;
   static constexpr int W_BYTES = TN * WSTRIDE;
   static constexpr int A_BYTES = TM * BK * 2;
   static constexpr int SC_BYTES = TN * SCALE_ROW;               // block scales of the whole tile
   static constexpr int OFF_W = AS * A_BYTES, OFF_SC = OFF_W + WS * W_BYTES;
   static constexpr int OFF_LUT = (OFF_SC + SC_BYTES + 15) / 16 * 16;
-  static constexpr int SMEM = OFF_LUT + 64;
-  static_assert(K % WK == 0 && SMEM <= 101376);
+  static constexpr int LUT_BYTES = FMT == FMT_VQ2 ? 256 * 16 : 64;
+  static constexpr int SMEM = OFF_LUT + LUT_BYTES;
+  static_assert(K % WK == 0 && WCODE % 16 == 0 && WSTRIDE % 16 == 0 && SMEM <= 101376);
 };
 
 struct GemmArgs {
@@ -105,6 +114,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
   unsigned char* w_smem = smem + C::OFF_W;
   uint8_t* sc_smem = smem + C::OFF_SC;
   float* lut = reinterpret_cast<float*>(smem + C::OFF_LUT);
+  float4* vq2_lut = reinterpret_cast<float4*>(smem + C::OFF_LUT);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 
   // ---- tile: n pair rows (from pb) of expert e x weight rows n0..n0+127
@@ -116,7 +126,12 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
   const int n0 = (blockIdx.x % NTILES_N) * TN;
   const uint8_t* code_tile = g.codes + (int64_t(e) * NE + n0) * C::CODE_ROW;
   const uint8_t* scale_tile = g.scales + (int64_t(e) * NE + n0) * C::SCALE_ROW;
-  if (tid < 16) lut[tid] = kE2M1[tid];
+  if constexpr (FMT == FMT_NVFP4) {
+    if (tid < 16) lut[tid] = kE2M1[tid];
+  } else if constexpr (FMT == FMT_VQ2) {
+    if (tid < 256) vq2_lut[tid] = kVQ2_f4[tid];
+  }
+  const float my_oq3 = FMT == FMT_OQ3 ? kOQ3_f[lane & 7] : 0.f;
 
   // activation rows of this thread's cp.async chunks: rows tid / 8 + 32 i, chunk tid % 8
   const uint16_t* arow[TM / 32];
@@ -140,8 +155,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     unsigned char* ws = w_smem + (chunk % C::WS) * C::W_BYTES;
     constexpr int CPR = C::WCODE / 16;  // 16-byte pieces per row
 #pragma unroll
-    for (int i = 0; i < TN * CPR / NT; ++i) {
-      const int id = tid + i * NT, row = id / CPR, ch = id % CPR;
+    for (int id = tid; id < TN * CPR; id += NT) {
+      const int row = id / CPR, ch = id % CPR;
       cp_async16(ws + row * C::WSTRIDE + ch * 16, code_tile + int64_t(row) * C::CODE_ROW + chunk * C::WCODE + ch * 16);
     }
   };
@@ -161,7 +176,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
   for (int j = 0; j < AS - 1; ++j) issue(j);
 
   const int c = lane & 3;
-  const float factor = FMT == FMT_NVFP4 ? __ldg(g.factors + e) : 1.f;
+  const float factor = FMT != FMT_MXFP8 ? __ldg(g.factors + e) : 1.f;
   const int mact = min((n + 15) / 16, TM / 16);  // active m16 row blocks (same for every warp)
   float acc[TM / 16][2][4];
 #pragma unroll
@@ -174,7 +189,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
       const int row = warp * 16 + nt * 8 + (lane >> 2);
-      if constexpr (FMT == FMT_NVFP4) {
+      if constexpr (FMT != FMT_MXFP8) {
         const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sc_smem + row * C::SCALE_ROW + ks * 4);
         const float2 lo = e4m3x2_to_float2(uint16_t(s4 & 0xffff)), hi = e4m3x2_to_float2(uint16_t(s4 >> 16));
         sc[nt][0] = lo.x, sc[nt][1] = lo.y, sc[nt][2] = hi.x, sc[nt][3] = hi.y;
@@ -198,13 +213,38 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         const uint32_t b0 = (wd.x >> (8 * c)) & 0xffu, b1 = (wd.y >> (8 * c)) & 0xffu;
         b[kk][nt][0] = pack_bf16x2((lut[b0 & 0xf] * s) * factor, (lut[b0 >> 4] * s) * factor);
         b[kk][nt][1] = pack_bf16x2((lut[b1 & 0xf] * s) * factor, (lut[b1 >> 4] * s) * factor);
-      } else {
+      } else if constexpr (FMT == FMT_MXFP8) {
         const uint4 q = *reinterpret_cast<const uint4*>(ws + row * C::WSTRIDE + kc);
         const uint32_t w0 = (c >> 1) ? q.y : q.x, w1 = (c >> 1) ? q.w : q.z;
         const float2 f0 = e4m3x2_to_float2(uint16_t(w0 >> (16 * (c & 1))));
         const float2 f1 = e4m3x2_to_float2(uint16_t(w1 >> (16 * (c & 1))));
         b[kk][nt][0] = pack_bf16x2(f0.x * s, f0.y * s);
         b[kk][nt][1] = pack_bf16x2(f1.x * s, f1.y * s);
+      } else if constexpr (FMT == FMT_VQ2) {
+        const uint32_t w4 = *reinterpret_cast<const uint32_t*>(ws + row * C::WSTRIDE + kc / 4);
+        const float4 v0 = vq2_lut[(w4 >> (8 * (c >> 1))) & 0xffu];
+        const float4 v1 = vq2_lut[(w4 >> (8 * (2 + (c >> 1)))) & 0xffu];
+        const float sf = s * factor;
+        const float a0 = (c & 1) ? v0.z : v0.x, a1 = (c & 1) ? v0.w : v0.y;
+        const float b0 = (c & 1) ? v1.z : v1.x, b1 = (c & 1) ? v1.w : v1.y;
+        b[kk][nt][0] = pack_bf16x2(a0 * sf, a1 * sf);
+        b[kk][nt][1] = pack_bf16x2(b0 * sf, b1 * sf);
+      } else {
+        const int g32 = kc >> 5, half = (kc >> 4) & 1;
+        const uint8_t* p = ws + row * C::WSTRIDE + g32 * 12;
+        const uint32_t lo = *reinterpret_cast<const uint32_t*>(p + half * 4);
+        const uint32_t hi16 = *reinterpret_cast<const uint16_t*>(p + 8 + half * 2);
+        const uint32_t q0 = ((lo >> (4 * c)) & 3u) | (((hi16 >> (2 * c)) & 1u) << 2);
+        const uint32_t q1 = ((lo >> (4 * c + 2)) & 3u) | (((hi16 >> (2 * c + 1)) & 1u) << 2);
+        const uint32_t q2 = ((lo >> (16 + 4 * c)) & 3u) | (((hi16 >> (8 + 2 * c)) & 1u) << 2);
+        const uint32_t q3 = ((lo >> (16 + 4 * c + 2)) & 3u) | (((hi16 >> (8 + 2 * c + 1)) & 1u) << 2);
+        const float sf = s * factor;
+        const float v0 = __shfl_sync(0xffffffffu, my_oq3, int(q0), 8);
+        const float v1 = __shfl_sync(0xffffffffu, my_oq3, int(q1), 8);
+        const float v2 = __shfl_sync(0xffffffffu, my_oq3, int(q2), 8);
+        const float v3 = __shfl_sync(0xffffffffu, my_oq3, int(q3), 8);
+        b[kk][nt][0] = pack_bf16x2(v0 * sf, v1 * sf);
+        b[kk][nt][1] = pack_bf16x2(v2 * sf, v3 * sf);
       }
       asm volatile("" : "+r"(b[kk][nt][0]), "+r"(b[kk][nt][1]));
     }
@@ -281,9 +321,14 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 template <int FMT, Mode MODE, int K, int TM>
 void launch(const GemmArgs& g, int grid, cudaStream_t stream) {
   constexpr int SMEM = Cfg<FMT, K, TM>::SMEM;
-  static const cudaError_t attr =
-      cudaFuncSetAttribute(wgemm_kernel<FMT, MODE, K, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-  if (attr != cudaSuccess) throw std::runtime_error("prefill wgemm: shared memory attribute failed");
+  static std::atomic<std::uint64_t> configured_epoch{0};
+  const std::uint64_t cur = ingine::cuda_device_epoch();
+  if (configured_epoch.load(std::memory_order_acquire) != cur) {
+    const cudaError_t attr =
+        cudaFuncSetAttribute(wgemm_kernel<FMT, MODE, K, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+    if (attr != cudaSuccess) throw std::runtime_error("prefill wgemm: shared memory attribute failed");
+    configured_epoch.store(cur, std::memory_order_release);
+  }
   wgemm_kernel<FMT, MODE, K, TM><<<grid, NT, SMEM, stream>>>(g);
 }
 
@@ -307,18 +352,40 @@ GemmArgs expert_args(const void* codes, const void* scales, const float* factors
 
 }  // namespace
 
+void set_vq2_codebook(const float* h_cb_256x4) {
+  if (!h_cb_256x4) throw std::invalid_argument("prefill: set_vq2_codebook: null pointer");
+  if (cudaMemcpyToSymbol(kVQ2_f4, h_cb_256x4, 256 * sizeof(float4)) != cudaSuccess)
+    throw std::runtime_error("prefill: set_vq2_codebook failed");
+}
+
+void set_oq3_codebook(const float* h_cb_8) {
+  if (!h_cb_8) throw std::invalid_argument("prefill: set_oq3_codebook: null pointer");
+  if (cudaMemcpyToSymbol(kOQ3_f, h_cb_8, 8 * sizeof(float)) != cudaSuccess)
+    throw std::runtime_error("prefill: set_oq3_codebook failed");
+}
+
 void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
                  cudaStream_t stream) {
   const GemmArgs g = expert_args(e.w13, e.w13_scale, e.w13_factor, x, w, act);
-  if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream);
-  else launch_rows<FMT_MXFP8, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream);
+  switch (e.fmt) {
+    case FMT_NVFP4: launch_rows<FMT_NVFP4, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream); break;
+    case FMT_MXFP8: launch_rows<FMT_MXFP8, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream); break;
+    case FMT_VQ2:   launch_rows<FMT_VQ2, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream); break;
+    case FMT_OQ3:   launch_rows<FMT_OQ3, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream); break;
+    default: throw std::invalid_argument("prefill: moe_gate_up: unknown format");
+  }
 }
 
 void moe_down(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w, __nv_bfloat16* down,
               cudaStream_t stream) {
   const GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, down);
-  if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
-  else launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
+  switch (e.fmt) {
+    case FMT_NVFP4: launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream); break;
+    case FMT_MXFP8: launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream); break;
+    case FMT_VQ2:   launch_rows<FMT_VQ2, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream); break;
+    case FMT_OQ3:   launch_rows<FMT_OQ3, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream); break;
+    default: throw std::invalid_argument("prefill: moe_down: unknown format");
+  }
 }
 
 }  // namespace ingine::kernels::prefill

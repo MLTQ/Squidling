@@ -817,13 +817,26 @@ export const SurprisalSphere: React.FC<SurprisalSphereProps> = ({
 
         {/* Live HUD corner overlay */}
         <div className="pointer-events-none absolute top-2.5 left-3 flex flex-col gap-1 text-[10px] mono-num text-slate-400">
-          <div>
-            PATHS <span className="text-cyan-300">{stats.paths}</span> · PTS{' '}
-            <span className="text-cyan-300">{stats.points}</span>
+          <div className="flex items-center gap-1.5">
+            <span>
+              PATHS <span className="text-cyan-300">{stats.paths}</span> · PTS{' '}
+              <span className="text-cyan-300">{stats.points}</span>
+            </span>
+            {latestTap?.lens_active && (
+              <span className="px-1.5 py-0.2 rounded border border-cyan-400/35 bg-cyan-500/15 text-cyan-200 text-[9px]">
+                CAUSAL FISHER BASIS
+              </span>
+            )}
           </div>
           <div>
             NOVELTY <span className="text-amber-300">{stats.novelty.toFixed(3)}</span> · ΔH{' '}
             <span className="text-cyan-300">{stats.latentVel.toFixed(3)}</span>
+            {latestTap?.lens_active && (
+              <>
+                {' '}· ΔKL <span className="text-amber-300">{(latestTap.fisher_surprisal ?? 0).toFixed(2)}</span>
+                {' '}· D<span className="text-emerald-300">{latestTap.converge_depth ?? 3}</span>
+              </>
+            )}
           </div>
         </div>
 

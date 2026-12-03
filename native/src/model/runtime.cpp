@@ -69,7 +69,8 @@ Runtime::Runtime(const RuntimeOptions& options) : options_(options) {
   if (options.max_ctx < 16) throw std::invalid_argument("max_ctx must be at least 16");
   if (options.kv_sidecar) kernels::sidecar::select_primary_device();
   CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
-  weights_ = load_weights(options.model_dir, options.dense_fp8, stream_, options.embed_cpu, options.experts_fp4);
+  weights_ = load_weights(options.model_dir, options.dense_fp8, stream_, options.embed_cpu, options.experts_fp4,
+                          options.experts_quant);
   if (!options.es_weights.empty()) apply_es_weights(weights_, options.es_weights, stream_);
   ablation_ = load_ablation(options.ablation);
   init();

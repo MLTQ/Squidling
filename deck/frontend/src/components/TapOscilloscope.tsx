@@ -1,6 +1,6 @@
-import React, { useEffect, useRef } from 'react';
-import { Activity, Cpu, Zap } from 'lucide-react';
-import type { GpuInfo, TapFrame } from '../types';
+import React, { useEffect, useRef, useState } from 'react';
+import { Activity, Cpu, Eye, Sparkles, Zap } from 'lucide-react';
+import type { DepthPred, GpuInfo, TapFrame } from '../types';
 
 interface TapOscilloscopeProps {
   tap: TapFrame | null;
@@ -8,13 +8,68 @@ interface TapOscilloscopeProps {
   packetsTotal: number;
 }
 
+interface CausalCompInfo {
+  rank: number;
+  share: number;
+  promotes: string[];
+  suppresses: string[];
+}
+
+interface LensMeta {
+  d3_token_alignment?: number;
+  fisher?: {
+    resample_kl: number;
+    pr_causal: number;
+    pr_variance: number;
+    top64_coverage: number;
+  };
+  causal_components?: CausalCompInfo[];
+}
+
 const HISTORY_LEN = 120;
+const CONV_HIST_LEN = 48;
 const DEPTH_COLORS = ['#94a3b8', '#38bdf8', '#14b8a6', '#2de2e6'];
+const CONV_BADGE = [
+  { label: 'LOCKED @ D0 (L5)', cls: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300', dot: '#34d399' },
+  { label: 'LOCKED @ D1 (L11·p1)', cls: 'border-cyan-400/40 bg-cyan-500/15 text-cyan-300', dot: '#2de2e6' },
+  { label: 'LOCKED @ D2 (L17·p2)', cls: 'border-sky-400/40 bg-sky-500/15 text-sky-300', dot: '#38bdf8' },
+  { label: 'DECIDED @ D3 (OUT)', cls: 'border-amber-400/40 bg-amber-500/15 text-amber-300', dot: '#f59e0b' },
+];
+
+function formatTok(tok: string): string {
+  if (!tok) return '∅';
+  return tok.replace(/\n/g, '↵').replace(/\t/g, '⇥');
+}
+
+function nuColor(nu: number | undefined, v: number): string {
+  if (typeof nu !== 'number') {
+    return v > 0.72 ? '#f59e0b' : v > 0.4 ? '#2de2e6' : '#0ea5e9';
+  }
+  if (nu >= 0.55) return '#2de2e6'; // early-readable across loop
+  if (nu >= 0.30) return '#f59e0b'; // emerges mid-loop
+  return '#a855f7';                 // late / dark until final pass
+}
 
 export const TapOscilloscope: React.FC<TapOscilloscopeProps> = ({ tap, gpus, packetsTotal }) => {
   const waveRef = useRef<HTMLCanvasElement | null>(null);
   const historyRef = useRef<number[][]>([[], [], [], []]);
   const specRef = useRef<number[]>(new Array(32).fill(0));
+  const convHistRef = useRef<number[]>([]);
+  const [lensMeta, setLensMeta] = useState<LensMeta | null>(null);
+  const [hoverComp, setHoverComp] = useState<number | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/lens/info')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (alive && d?.loaded && d?.meta) setLensMeta(d.meta);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!tap || !tap.connected) return;
@@ -25,6 +80,10 @@ export const TapOscilloscope: React.FC<TapOscilloscopeProps> = ({ tap, gpus, pac
     }
     if (tap.spectrum?.length === 32) {
       specRef.current = tap.spectrum;
+    }
+    if (tap.lens_active && typeof tap.converge_depth === 'number' && tap.phase !== 'idle') {
+      convHistRef.current.push(tap.converge_depth);
+      if (convHistRef.current.length > CONV_HIST_LEN) convHistRef.current.shift();
     }
   }, [tap]);
 
@@ -91,12 +150,147 @@ export const TapOscilloscope: React.FC<TapOscilloscopeProps> = ({ tap, gpus, pac
   }, []);
 
   const spectrum = tap?.spectrum?.length === 32 ? tap.spectrum : specRef.current;
+  const spectrumNu = tap?.spectrum_nu ?? [];
   const depthCos = tap?.depth_cos ?? [1, 1, 1];
   const specWidth = tap?.spec_width || 7;
   const specAcc = tap?.spec_accepted || 0;
+  const lensActive = Boolean(tap?.lens_active);
+  const depthPreds: DepthPred[] = tap?.depth_preds ?? [];
+  const convDepth = Math.max(0, Math.min(3, tap?.converge_depth ?? 3));
+  const convBadge = CONV_BADGE[convDepth];
+  const activeComp =
+    hoverComp !== null && lensMeta?.causal_components?.[hoverComp]
+      ? lensMeta.causal_components[hoverComp]
+      : null;
 
   return (
     <div className="flex flex-col gap-4">
+      {/* Live 4-Depth KL Loop Lens Readout Strip */}
+      {(lensActive || lensMeta) && (
+        <div className="deck-panel rounded-xl p-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center gap-2">
+              <Eye className="w-4 h-4 text-cyan-400" />
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-200">
+                Live 4-Depth KL Loop Lens
+              </h3>
+              <span className={`text-[10px] mono-num px-1.5 py-0.5 rounded border ${convBadge.cls}`}>
+                {depthPreds.length === 4 ? convBadge.label : 'READY · AWAITING TOKENS'}
+              </span>
+            </div>
+            <div className="flex items-center gap-3 text-[10px] mono-num text-slate-300">
+              <span>
+                Fisher ΔKL{' '}
+                <span className="text-amber-300 font-semibold">
+                  {(tap?.fisher_surprisal ?? 0).toFixed(3)}
+                </span>{' '}
+                nats
+              </span>
+              {lensMeta?.fisher && (
+                <span className="text-slate-400 hidden sm:inline">
+                  PR_causal <span className="text-cyan-300">{lensMeta.fisher.pr_causal}</span> / PR_var{' '}
+                  {lensMeta.fisher.pr_variance}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* 4 Depth Prediction Cards: D0 -> D1 -> D2 -> D3 */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+            {(depthPreds.length === 4
+              ? depthPreds
+              : [
+                  { depth: 0, label: 'D0 · L5', entropy: 0, top: [] },
+                  { depth: 1, label: 'D1 · L11·p1', entropy: 0, top: [] },
+                  { depth: 2, label: 'D2 · L17·p2', entropy: 0, top: [] },
+                  { depth: 3, label: 'D3 · Out', entropy: 0, top: [] },
+                ]
+            ).map((dp, dIdx) => {
+              const finalId = depthPreds[3]?.top?.[0]?.id;
+              const matched = finalId !== undefined && dp.top[0]?.id === finalId;
+              return (
+                <div
+                  key={dp.label}
+                  className={`deck-card rounded-lg p-2.5 flex flex-col gap-1.5 border ${
+                    matched && dIdx < 3
+                      ? 'border-emerald-400/35 bg-emerald-500/5'
+                      : dIdx === 3
+                      ? 'border-cyan-400/35 bg-cyan-500/5'
+                      : 'border-slate-800/80'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[10px] mono-num">
+                    <span className="flex items-center gap-1.5 font-semibold text-slate-200">
+                      <span className="w-2 h-2 rounded-full" style={{ background: DEPTH_COLORS[dIdx] }} />
+                      {dp.label}
+                    </span>
+                    <span className="text-slate-400">H {dp.entropy.toFixed(1)}</span>
+                  </div>
+                  {dp.top.length > 0 ? (
+                    <div className="flex flex-col gap-1">
+                      {dp.top.slice(0, 3).map((item, rank) => (
+                        <div key={`${item.id}-${rank}`} className="flex items-center gap-1.5 text-[11px] mono-num">
+                          <span
+                            className={`px-1 py-0.5 rounded truncate max-w-[92px] ${
+                              rank === 0
+                                ? matched
+                                  ? 'bg-emerald-500/20 text-emerald-200 font-semibold'
+                                  : 'bg-cyan-500/15 text-cyan-100 font-semibold'
+                                : 'text-slate-400'
+                            }`}
+                            title={JSON.stringify(item.tok)}
+                          >
+                            {formatTok(item.tok)}
+                          </span>
+                          <div className="flex-1 h-1.5 bg-slate-900/90 rounded-full overflow-hidden">
+                            <div
+                              className="h-full rounded-full transition-all duration-75"
+                              style={{
+                                width: `${Math.max(3, Math.round(item.p * 100))}%`,
+                                background: rank === 0 ? DEPTH_COLORS[dIdx] : '#475569',
+                              }}
+                            />
+                          </div>
+                          <span className="w-8 text-right text-[10px] text-slate-400">
+                            {(item.p * 100).toFixed(0)}%
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="h-[54px] flex items-center justify-center text-[10px] mono-num text-slate-500">
+                      idle
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Rolling Convergence Depth Sparkline */}
+          {convHistRef.current.length > 0 && (
+            <div className="flex items-center gap-2 text-[10px] mono-num text-slate-400">
+              <span className="shrink-0">Convergence history:</span>
+              <div className="flex-1 flex items-end gap-[2px] h-3.5">
+                {convHistRef.current.map((cd, i) => (
+                  <div
+                    key={i}
+                    className="flex-1 rounded-sm"
+                    style={{
+                      height: `${[100, 75, 50, 28][cd] ?? 28}%`,
+                      background: CONV_BADGE[cd]?.dot ?? '#f59e0b',
+                      opacity: 0.35 + (i / convHistRef.current.length) * 0.65,
+                    }}
+                    title={`Token -${convHistRef.current.length - i}: ${CONV_BADGE[cd]?.label}`}
+                  />
+                ))}
+              </div>
+              <span className="shrink-0 text-slate-500">tall = early D0 · short = late D3</span>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 4-Depth Residual Convergence Oscilloscope */}
       <div className="deck-panel rounded-xl p-4 flex flex-col gap-3">
         <div className="flex items-center justify-between flex-wrap gap-2">
@@ -110,7 +304,7 @@ export const TapOscilloscope: React.FC<TapOscilloscopeProps> = ({ tap, gpus, pac
             </span>
           </div>
           <div className="flex items-center gap-3 text-[10px] mono-num">
-            {['D0 (L5)', 'D1 (L11)', 'D2 (L17)', 'D3 (L23)'].map((lbl, idx) => (
+            {['D0 (L5)', 'D1 (L11)', 'D2 (L17)', 'D3 (Out)'].map((lbl, idx) => (
               <span key={lbl} className="flex items-center gap-1 text-slate-300">
                 <span className="w-2 h-2 rounded-full" style={{ background: DEPTH_COLORS[idx] }} />
                 {lbl}: {(tap?.depth_rms?.[idx] ?? 0).toFixed(2)}
@@ -121,7 +315,7 @@ export const TapOscilloscope: React.FC<TapOscilloscopeProps> = ({ tap, gpus, pac
 
         <canvas ref={waveRef} className="w-full h-[185px] rounded-lg border border-cyan-400/15" />
 
-        {/* Cross-depth cosine convergence + 32-band activation spectrum */}
+        {/* Cross-depth cosine convergence + Top-32 Causal Fisher Spectrum */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="deck-card rounded-lg p-3 flex flex-col gap-2">
             <div className="flex items-center justify-between text-[11px]">
@@ -148,22 +342,56 @@ export const TapOscilloscope: React.FC<TapOscilloscopeProps> = ({ tap, gpus, pac
 
           <div className="deck-card rounded-lg p-3 flex flex-col gap-2">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-slate-400 uppercase tracking-wider">2304D Activation Spectrum</span>
+              <span className="text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                {lensActive ? (
+                  <>
+                    <Sparkles className="w-3 h-3 text-cyan-400" />
+                    Top-32 Causal Fisher Components
+                  </>
+                ) : (
+                  '2304D Activation Spectrum'
+                )}
+              </span>
               <span className="mono-num text-cyan-300">pos {tap?.pos ?? 0}</span>
             </div>
-            <div className="flex items-end gap-[3px] h-14 pt-1">
-              {spectrum.map((v, i) => (
-                <div
-                  key={i}
-                  className="flex-1 rounded-t-sm transition-all duration-75"
-                  style={{
-                    height: `${Math.max(6, Math.round(v * 100))}%`,
-                    background: v > 0.72 ? '#f59e0b' : v > 0.4 ? '#2de2e6' : '#0ea5e9',
-                    opacity: 0.35 + v * 0.65,
-                  }}
-                />
-              ))}
+            <div
+              className="flex items-end gap-[3px] h-14 pt-1"
+              onMouseLeave={() => setHoverComp(null)}
+            >
+              {spectrum.map((v, i) => {
+                const nu = spectrumNu[i];
+                return (
+                  <div
+                    key={i}
+                    onMouseEnter={() => setHoverComp(i)}
+                    className="flex-1 rounded-t-sm transition-all duration-75 cursor-pointer"
+                    style={{
+                      height: `${Math.max(6, Math.round(v * 100))}%`,
+                      background: nuColor(nu, v),
+                      opacity: hoverComp === i ? 1.0 : 0.35 + v * 0.65,
+                    }}
+                  />
+                );
+              })}
             </div>
+            {lensActive && (
+              <div className="text-[10px] mono-num text-slate-400 truncate min-h-[15px]">
+                {activeComp ? (
+                  <span>
+                    <span className="text-cyan-300">C{activeComp.rank}</span>{' '}
+                    ({(activeComp.share * 100).toFixed(1)}% · ν={(spectrumNu[activeComp.rank - 1] ?? 0).toFixed(2)}){' '}
+                    <span className="text-emerald-300">
+                      +{activeComp.promotes.slice(0, 3).map(formatTok).join(' ')}
+                    </span>{' '}
+                    <span className="text-amber-300">
+                      −{activeComp.suppresses.slice(0, 2).map(formatTok).join(' ')}
+                    </span>
+                  </span>
+                ) : (
+                  <span>hover bar for DLA · cyan=early ν · amber=mid · violet=late</span>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

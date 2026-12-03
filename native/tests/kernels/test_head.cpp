@@ -327,6 +327,35 @@ bool test_fast_distribution(Rng& rng) {
   return ok;
 }
 
+bool test_penalties_and_bias() {
+  std::vector<float> l(V, 0.0f);
+  l[10] = 6.0f;    // positive logit, appears 3 times
+  l[20] = -4.0f;   // negative logit, appears 1 time
+  l[30] = 5.0f;    // untouched by history, biased by DRY
+  l[40] = 2.0f;    // untouched by either
+  const std::vector<std::int32_t> hist = {10, 20, 10, 10};
+  const std::vector<std::int32_t> bias_ids = {30, 10};
+  const std::vector<float> bias_vals = {-1000.0f, -1.5f};
+
+  DeviceArray<float> dl(l), dbv(bias_vals);
+  DeviceArray<std::int32_t> dh(hist), dbi(bias_ids);
+  head::apply_penalties(dl.get(), V, dh.get(), int(hist.size()), /*rep=*/1.2f, /*freq=*/0.5f, /*pres=*/0.25f, g_stream);
+  head::apply_logit_bias(dl.get(), V, dbi.get(), dbv.get(), int(bias_ids.size()), g_stream);
+  sync();
+  const auto got = dl.download();
+
+  // Expected:
+  // l[10]: 6.0 / 1.2 - 0.25 - 0.5 * 3 - 1.5 = 5.0 - 0.25 - 1.5 - 1.5 = 1.75
+  // l[20]: -4.0 * 1.2 - 0.25 - 0.5 * 1 = -4.8 - 0.25 - 0.5 = -5.55
+  // l[30]: 5.0 - 1000.0 = -995.0
+  // l[40]: 2.0
+  const bool pass = std::fabs(got[10] - 1.75f) < 1e-4f && std::fabs(got[20] - (-5.55f)) < 1e-4f &&
+                    std::fabs(got[30] - (-995.0f)) < 1e-4f && std::fabs(got[40] - 2.0f) < 1e-5f;
+  std::printf("%s apply_penalties + apply_logit_bias (got %.3f, %.3f, %.1f, %.3f)\n", pass ? "PASS" : "FAIL",
+              got[10], got[20], got[30], got[40]);
+  return pass;
+}
+
 }  // namespace
 
 int main() {
@@ -344,6 +373,7 @@ int main() {
   ok &= test_fast_paths(rng);
   ok &= test_fast_distribution(rng);
   ok &= test_fast_truncation(rng);
+  ok &= test_penalties_and_bias();
   INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;

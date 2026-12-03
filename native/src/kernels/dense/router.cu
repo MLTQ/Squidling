@@ -27,6 +27,9 @@
 #include "kernels/dense/dense.h"
 #include "kernels/dense/dsmem.cuh"
 
+#include "core/device.h"
+
+#include <atomic>
 #include <type_traits>
 
 namespace cg = cooperative_groups;
@@ -38,10 +41,9 @@ constexpr int EXPERTS = 128, TOPK = 8;
 // L2 class of the weight loads (l2.cuh): none (see gates.cu: evict-last residency made the step slower)
 constexpr l2::Evict WEIGHT_L2 = l2::Evict::none;
 
-#if !INGINE_HAS_SM90
+// Fallback global scratch + monotonic barrier used on <sm_90 (also visible during host pass).
 __device__ __align__(16) float g_router_logits[8][EXPERTS];
 __device__ unsigned int g_router_bar = 0;
-#endif
 
 template <int CL, bool WF32, int M>
 __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const __nv_bfloat16* __restrict__ x,
@@ -215,24 +217,30 @@ void launch_router(int M, const __nv_bfloat16* x, const void* w, const float* bi
 // 16-CTA clusters need the non-portable opt-in and a GPC with 16 free SMs; fall back to 8 otherwise.
 int router_cluster_size() {
 #if INGINE_HAS_SM90
-  static const int cl = [] {
+  static std::atomic<std::uint64_t> configured_epoch{0};
+  static std::atomic<int> cached_cl{8};
+  const std::uint64_t cur = ingine::cuda_device_epoch();
+  if (configured_epoch.load(std::memory_order_acquire) != cur) {
+    int cl = 8;
     auto k = router_kernel<16, true, 8>;
-    if (cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
+    if (cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess) {
+      cudaLaunchConfig_t cfg = {};
+      cfg.gridDim = dim3(16);
+      cfg.blockDim = dim3(32 * EXPERTS / 16);
+      cudaLaunchAttribute attr[1];
+      attr[0].id = cudaLaunchAttributeClusterDimension;
+      attr[0].val.clusterDim.x = 16; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
+      cfg.attrs = attr; cfg.numAttrs = 1;
+      int n = 0;
+      if (cudaOccupancyMaxActiveClusters(&n, k, &cfg) != cudaSuccess) { (void)cudaGetLastError(); n = 0; }
+      cl = n > 0 ? 16 : 8;
+    } else {
       (void)cudaGetLastError();
-      return 8;
     }
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3(16);
-    cfg.blockDim = dim3(32 * EXPERTS / 16);
-    cudaLaunchAttribute attr[1];
-    attr[0].id = cudaLaunchAttributeClusterDimension;
-    attr[0].val.clusterDim.x = 16; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
-    cfg.attrs = attr; cfg.numAttrs = 1;
-    int n = 0;
-    if (cudaOccupancyMaxActiveClusters(&n, k, &cfg) != cudaSuccess) { (void)cudaGetLastError(); n = 0; }
-    return n > 0 ? 16 : 8;
-  }();
-  return cl;
+    cached_cl.store(cl, std::memory_order_release);
+    configured_epoch.store(cur, std::memory_order_release);
+  }
+  return cached_cl.load(std::memory_order_acquire);
 #else
   return 16;
 #endif

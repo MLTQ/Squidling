@@ -120,6 +120,8 @@ async def api_status() -> dict[str, Any]:
             "started_at": pm.serve.started_at,
             "exit_code": pm.serve.exit_code,
             "healthy": health["healthy"],
+            "loaded": health["loaded"],
+            "state": health["state"],
             "url": health["url"],
             "models": health["models"],
             "config": pm.serve_config,
@@ -163,6 +165,41 @@ async def api_serve_start(cfg: dict[str, Any]) -> dict[str, Any]:
 @app.post("/api/serve/stop")
 async def api_serve_stop() -> dict[str, Any]:
     return await pm.stop_serve()
+
+
+@app.post("/api/serve/load")
+async def api_serve_load() -> dict[str, Any]:
+    url = f"{pm.serve_url()}/v1/load"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=300.0, write=10.0, pool=5.0)) as client:
+            r = await client.post(url)
+            if r.status_code != 200:
+                raise HTTPException(status_code=r.status_code, detail=r.text)
+            return r.json()
+    except HTTPException:
+        raise
+    except httpx.ConnectError:
+        raise HTTPException(status_code=503, detail="ingine-serve is offline.")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/serve/unload")
+async def api_serve_unload(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    url = f"{pm.serve_url()}/v1/unload"
+    payload = {"force": bool(body.get("force", False))} if body else {}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0)) as client:
+            r = await client.post(url, json=payload)
+            if r.status_code != 200:
+                raise HTTPException(status_code=r.status_code, detail=r.text)
+            return r.json()
+    except HTTPException:
+        raise
+    except httpx.ConnectError:
+        raise HTTPException(status_code=503, detail="ingine-serve is offline.")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/serve/logs")
@@ -220,6 +257,16 @@ def _load_steering_profiles() -> list[dict[str, Any]]:
         except Exception:
             continue
     return out
+
+
+@app.get("/api/lens/info")
+async def api_lens_info() -> dict[str, Any]:
+    if not tap_listener.lens.loaded:
+        tap_listener.lens.try_load()
+    return {
+        "loaded": tap_listener.lens.loaded,
+        "meta": tap_listener.lens.meta if tap_listener.lens.loaded else None,
+    }
 
 
 @app.get("/api/steering/list")
@@ -420,6 +467,8 @@ async def api_chat_stream(request: Request):
                                                     sm["latent_dir"] = tap_f.get("latent_dir")
                                                     sm["latent_velocity"] = tap_f.get("latent_velocity")
                                                     sm["loop_drift"] = tap_f.get("loop_drift")
+                                                    sm["fisher_surprisal"] = tap_f.get("fisher_surprisal", 0.0)
+                                                    sm["converge_depth"] = tap_f.get("converge_depth", 3)
                                                     sm["spec_accepted"] = tap_f.get("spec_accepted", 0)
                                                     sm["spec_width"] = tap_f.get("spec_width", 0)
                                             _broadcast_token_event(
@@ -467,6 +516,8 @@ async def ws_telemetry(ws: WebSocket) -> None:
                     "gpus": gpus,
                     "serve_running": pm.serve.running,
                     "serve_healthy": health["healthy"],
+                    "serve_loaded": health["loaded"],
+                    "serve_state": health["state"],
                     "rsi_running": pm.rsi.running,
                     "rsi_metrics": pm.read_rsi_metrics() if pm.rsi.running else None,
                     "tap_packets": tap_listener.packets_total,

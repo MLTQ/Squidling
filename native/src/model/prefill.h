@@ -37,6 +37,16 @@ struct EmbedRows {
   const __nv_bfloat16* src = nullptr;
 };
 
+// Mid-layer latent bus injection rows for rows [row, row + count) of a chunk.
+// point == 0 (PreLayer): overwrites hidden state entering `layer` on pass 0.
+// point == 1 (PostLayer): overwrites hidden state exiting `layer` on pass 0 (e.g. layer=5 PostLayer => B1_ entering L6).
+struct LayerPatch {
+  int layer = 5;
+  int point = 1;
+  int row = 0, count = 0;
+  const __nv_bfloat16* src = nullptr;
+};
+
 // Optional linear-layer activation hook for closed-form FP-Solve & Null-Space Context Distillation.
 enum class HookMatrix : int {
   QkvGateDown0 = 0,
@@ -63,6 +73,8 @@ struct PrefillHook {
       on_linear;
   // Called on `stream` immediately after each visit's post-MLP conv write y2 (fp32 [T, H]), before steering.
   std::function<void(int visit, int l, int p, const float* y2, int T, int H, cudaStream_t s)> on_visit_out;
+  // Called on `stream` with the materialized fp32 [T, H] residual state entering (visit, l, p) (e.g. v=5 Pre-L5, v=6 B1_ Post-L5).
+  std::function<void(int visit, int l, int p, const float* hid, int T, int H, cudaStream_t s)> on_layer_in;
 };
 
 class Prefiller {
@@ -72,9 +84,10 @@ class Prefiller {
   Prefiller(const Prefiller&) = delete;
   Prefiller& operator=(const Prefiller&) = delete;
 
-  // Tokens with a negative id must be covered by `rows` (their embedding is the image placeholder's otherwise).
+  // Tokens with a negative id must be covered by `rows` or `patches` (their L0 embedding is IMAGE_PLACEHOLDER_ID otherwise).
   void run(State& state, const std::int32_t* tokens, int T, int pos0, float* logits, Tensor* taps,
-           std::span<const EmbedRows> rows = {}, const PrefillHook* hook = nullptr);
+           std::span<const EmbedRows> rows = {}, const PrefillHook* hook = nullptr,
+           std::span<const LayerPatch> patches = {});
 
   int max_chunk() const { return max_chunk_; }
   std::size_t device_bytes() const;  // scratch held by this object

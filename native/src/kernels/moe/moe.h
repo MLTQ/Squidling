@@ -14,7 +14,12 @@
 
 namespace ingine::kernels::moe {
 
-enum class Format : int { NVFP4 = 0, MXFP8 = 1 };
+enum class Format : int { NVFP4 = 0, MXFP8 = 1, VQ2 = 2, OQ3 = 3 };
+
+// Upload codebooks into constant memory for VQ2 ([256, 4] FP32) and OQ3 ([8] FP32).
+// Safe to call during model load (before launching VQ2/OQ3 kernels).
+void set_vq2_codebook(const float* h_cb_256x4);
+void set_oq3_codebook(const float* h_cb_8);
 
 // moe_up: W13 GEMV of the selected experts + softcapped SwiGLU. x bf16 [M, H], idx int32 [M, 8],
 // out bf16 [M, 8, I]. NVFP4: w13 u8 [128, 2I, H/2], w13_scale e4m3 [128, 2I, H/16], w13_factor fp32 [128];

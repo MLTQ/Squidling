@@ -1,5 +1,10 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file alias="LensLabTab.qml">LensLabTab.qml</file>
+        <file alias="OpticalDoseTab.qml">OpticalDoseTab.qml</file>
+        <file alias="SpaceTab.qml">SpaceTab.qml</file>
+        <file alias="LexotomyTab.qml">LexotomyTab.qml</file>
+        <file alias="ModalityBusTab.qml">ModalityBusTab.qml</file>
     </qresource>
 </RCC>

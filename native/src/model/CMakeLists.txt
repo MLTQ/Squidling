@@ -1,3 +1,13 @@
+add_library(ingine_modality_bus STATIC modality_bus.cu)
+ingine_internal_includes(ingine_modality_bus)
+target_include_directories(ingine_modality_bus PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(ingine_modality_bus PUBLIC ingine_core nlohmann_json::nlohmann_json CUDA::cudart CUDA::cublas)
+set_target_properties(ingine_modality_bus PROPERTIES
+  CUDA_ARCHITECTURES "75;${CMAKE_CUDA_ARCHITECTURES}"
+  CUDA_SEPARABLE_COMPILATION OFF)
+target_compile_options(ingine_modality_bus PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo --expt-relaxed-constexpr>)
+
 add_library(ingine_model STATIC
   weights.cpp
   state.cpp
@@ -20,6 +30,7 @@ ingine_internal_includes(ingine_model)
 target_include_directories(ingine_model PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(ingine_model PUBLIC
   ingine_core
+  ingine_modality_bus
   ingine_kernels_dense
   ingine_kernels_moe
   ingine_kernels_attn

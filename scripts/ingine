@@ -22,10 +22,13 @@ Commands
                    ingine-serve after the profile, so later flags win (e.g. --max-ctx 131072).
   start [args...]  Start the server in the background as the systemd user unit $UNIT (or, without a
                    systemd user session, as a nohup process logging to .run/ingine.log), wait until
-                   /health answers, then print the API URL and model id. Returns at once if it already
+                   /health answers, then print the API URL and model id. Extra flags are forwarded to
+                   ingine-serve (e.g. --start-unloaded, --auto-load). Returns at once if it already
                    runs; exits 1 if the server fails or is not ready within INGINE_START_TIMEOUT seconds
                    (it keeps starting then).
   stop             Stop the server and wait until the port is free.
+  load             Load model weights onto the GPU (POST /v1/load) on a running server.
+  unload [--force] Evict model weights from the GPU and release VRAM (POST /v1/unload).
   status           Server state, /health, /v1/models and GPU memory. Exit 0 ready, 1 starting, 3 stopped.
   logs [-f]        Server log (journalctl --user -u $UNIT, or .run/ingine.log); -f follows it.
   update           Update the code, rebuild the server and update the model: bash setup.sh --update.
@@ -194,6 +197,10 @@ cmd_start() {
     return 0
   fi
   have_systemd || MODE=fallback
+  local start_msg="loading the model..."
+  if [[ " $INGINE_EXTRA_ARGS $* " == *" --start-unloaded "* ]]; then
+    start_msg="starting unloaded (0 B VRAM)..."
+  fi
   if is_running; then
     if fallback_pid >/dev/null; then MODE=fallback; fi
     say "The server is already starting; waiting for it."
@@ -210,20 +217,23 @@ cmd_start() {
       --working-directory="$ROOT" --property=TimeoutStopSec=30 \
       "${env[@]}" "$SELF" serve "$@" \
       || unit_running || die "systemd-run could not start the user unit $UNIT."
-    say "Started the user unit $UNIT; loading the model..."
+    say "Started the user unit $UNIT; $start_msg"
   else
     say "--- start $(date '+%F %T') ---" >> "$RUN/ingine.log"
     nohup setsid "$SELF" serve "$@" >> "$RUN/ingine.log" 2>&1 < /dev/null 9>&- &
     say "$!" > "$RUN/ingine.pid"
-    say "Started process $! (no systemd user session; log: $RUN/ingine.log); loading the model..."
+    say "Started process $! (no systemd user session; log: $RUN/ingine.log); $start_msg"
   fi
 
-  local start=$SECONDS next=0 elapsed
+  local start=$SECONDS next=0 elapsed loaded state_note
   while :; do
     if body="$(http_get /health)"; then
       model="$(json_field model "$body")"
-      say "Ready after $((SECONDS - start)) s: $BASE/v1 (model $model)"
-      notify normal "Inkling ingine ready" "$BASE/v1 (model $model)"
+      loaded="$(json_field loaded "$body")"
+      state_note=""
+      if [[ "$loaded" == false ]]; then state_note=", unloaded"; fi
+      say "Ready after $((SECONDS - start)) s: $BASE/v1 (model $model$state_note)"
+      notify normal "Inkling ingine ready" "$BASE/v1 (model $model$state_note)"
       return 0
     fi
     if ! is_running; then
@@ -320,6 +330,31 @@ cmd_status() {
   return "$code"
 }
 
+cmd_load() {
+  require_curl
+  local body
+  body="$(curl -fsS --max-time "$INGINE_START_TIMEOUT" -X POST "$BASE/v1/load")" \
+    || die "POST $BASE/v1/load failed (is the server running?)."
+  say "$body"
+}
+
+cmd_unload() {
+  require_curl
+  local force=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --force|-f) force=1 ;;
+      *) die "unknown unload option: $arg" ;;
+    esac
+  done
+  local payload='{}'
+  (( force )) && payload='{"force":true}'
+  local body
+  body="$(curl -fsS --max-time 60 -X POST -H 'Content-Type: application/json' -d "$payload" "$BASE/v1/unload")" \
+    || die "POST $BASE/v1/unload failed (is the server running?)."
+  say "$body"
+}
+
 cmd_logs() {
   local follow=0 rest=() arg
   for arg in "$@"; do
@@ -345,6 +380,8 @@ case "$command" in
   serve) cmd_serve "$@" ;;
   start) cmd_start "$@" ;;
   stop) cmd_stop ;;
+  load) cmd_load "$@" ;;
+  unload) cmd_unload "$@" ;;
   status) cmd_status ;;
   logs) cmd_logs "$@" ;;
   update) cmd_update "$@" ;;

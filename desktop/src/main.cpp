@@ -9,6 +9,8 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "lens_widget.h"
+#include "space_viewer.h"
 #include "tap_scope.h"
 #include "theme.h"
 
@@ -21,6 +23,8 @@ int main(int argc, char *argv[]) {
 
     QQuickStyle::setStyle("Material");
     qmlRegisterType<TapScopeItem>("Squidling", 1, 0, "TapScopeItem");
+    qmlRegisterType<LensWidgetItem>("Squidling", 1, 0, "LensWidgetItem");
+    qmlRegisterType<SpaceViewerItem>("Squidling", 1, 0, "SpaceViewerItem");
 
     Theme theme;
     Backend backend;
@@ -44,7 +48,19 @@ int main(int argc, char *argv[]) {
                 win->setProperty("activeTab", 1);
                 QTimer::singleShot(350, win, [win, prefix] {
                     win->grabWindow().save(prefix + "_affect.png");
-                    QCoreApplication::quit();
+                    win->setProperty("activeTab", 4);
+                    QTimer::singleShot(450, win, [win, prefix] {
+                        win->grabWindow().save(prefix + "_optical.png");
+                        win->setProperty("activeTab", 5);
+                        QTimer::singleShot(700, win, [win, prefix] {
+                            win->grabWindow().save(prefix + "_space.png");
+                            win->setProperty("activeTab", 6);
+                            QTimer::singleShot(350, win, [win, prefix] {
+                                win->grabWindow().save(prefix + "_lexotomy.png");
+                                QCoreApplication::quit();
+                            });
+                        });
+                    });
                 });
             });
         }

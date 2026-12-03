@@ -660,6 +660,87 @@ export const AffectLab: React.FC<AffectLabProps> = ({
             ) : null}
           </div>
 
+          {/* Causal Lens Audit (Fisher KL & Direct Logit Path) */}
+          {selected?.lens_audit && (
+            <div className="rounded-xl border border-cyan-500/25 bg-[#08111e] p-4 space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="text-xs font-semibold text-cyan-200 uppercase tracking-wider flex items-center gap-2">
+                  <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                  Causal Lens Audit (Fisher KL &amp; Direct Logit Path)
+                </div>
+                <span className="text-[10px] mono-num text-slate-400">
+                  exact output Fisher F₃ · softcap=30
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] mono-num">
+                <div className="rounded-lg border border-slate-800 bg-[#050b13] p-2">
+                  <div className="text-[9px] text-slate-500 uppercase">Fisher Align</div>
+                  <div className="text-sm font-bold text-cyan-300">
+                    {(selected.lens_audit.fisher_alignment ?? 1).toFixed(2)}×
+                  </div>
+                  <div className="text-[9px] text-slate-500">vs random dir</div>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-[#050b13] p-2">
+                  <div className="text-[9px] text-slate-500 uppercase">KL @ 1×</div>
+                  <div className="text-sm font-bold text-amber-300">
+                    {selected.lens_audit.kl_at_1x.toFixed(4)}
+                  </div>
+                  <div className="text-[9px] text-slate-500">
+                    0.05-nat @ {selected.lens_audit.kl_matched_scale.toFixed(2)}×
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-[#050b13] p-2">
+                  <div className="text-[9px] text-slate-500 uppercase">Top-32 Causal</div>
+                  <div className="text-sm font-bold text-emerald-300">
+                    {(selected.lens_audit.causal_top32_share * 100).toFixed(1)}%
+                  </div>
+                  <div className="text-[9px] text-slate-500">subspace share</div>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-[#050b13] p-2">
+                  <div className="text-[9px] text-slate-500 uppercase">DLA Kurtosis</div>
+                  <div className="text-sm font-bold text-fuchsia-300">
+                    {selected.lens_audit.dla_kurt.toFixed(1)}
+                  </div>
+                  <div className="text-[9px] text-slate-500">logit selectivity</div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px] mono-num">
+                <div className="space-y-1">
+                  <div className="text-[10px] text-emerald-300/90 uppercase tracking-wider">
+                    Direct Logit Promotes (+)
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {selected.lens_audit.dla_up.slice(0, 8).map((tok, i) => (
+                      <span
+                        key={`up-${i}`}
+                        className="px-1.5 py-0.5 rounded border border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+                      >
+                        {tok.replace(/\n/g, '↵')}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-[10px] text-amber-300/90 uppercase tracking-wider">
+                    Direct Logit Suppresses (−)
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {selected.lens_audit.dla_dn.slice(0, 8).map((tok, i) => (
+                      <span
+                        key={`dn-${i}`}
+                        className="px-1.5 py-0.5 rounded border border-amber-400/30 bg-amber-500/10 text-amber-200"
+                      >
+                        {tok.replace(/\n/g, '↵')}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Recurrent Visit Localization Chart */}
           {selected && nv > 0 && (
             <div className="rounded-xl border border-slate-800/90 bg-[#08111e] p-4 space-y-2.5">

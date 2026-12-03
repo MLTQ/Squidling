@@ -11,11 +11,14 @@
 #include "core/safetensors.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
+#include "kernels/sidecar/sidecar.h"
 #include "model/drafter.h"
 #include "model/es_engine.h"
 #include "model/fp_solve.h"
+#include "model/modality_bus.h"
 #include "model/model_kernels.h"
 #include "model/prefill.h"
+#include "model/repeat_guard.h"
 #include "model/runtime.h"
 #include "model/spec.h"
 #include "model/tap_stream.h"
@@ -23,16 +26,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <deque>
+#include <fstream>
 #include <mutex>
 #include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ingine::model {
 namespace {
@@ -42,6 +49,24 @@ namespace head = kernels::head;
 double seconds_since(std::chrono::steady_clock::time_point t) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
+
+inline float lex_bf16_to_f32(std::uint16_t b) {
+  const std::uint32_t w = std::uint32_t(b) << 16;
+  float f;
+  std::memcpy(&f, &w, 4);
+  return f;
+}
+
+inline std::uint16_t lex_f32_to_bf16(float f) {
+  std::uint32_t w;
+  std::memcpy(&w, &f, 4);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return std::uint16_t((w >> 16) | 0x40);
+  return std::uint16_t((w + 0x7fffu + ((w >> 16) & 1u)) >> 16);
+}
+
+constexpr std::int32_t kCotEndMsgId = 200010;  // <|end_message|>
+constexpr std::int32_t kCotThinkId = 200008;   // <|content_thinking|>
+constexpr std::int32_t kCotTextId = 200004;    // <|content_text|>
 
 const RuntimeOptions& without_spec(const RuntimeOptions& options) {
   if (options.spec) throw std::invalid_argument("make_generator over given weights: spec needs the model directory");
@@ -63,9 +88,402 @@ class EngineGenerator final : public Generator {
   int max_model_len() const override { return options_.max_ctx; }
 
   bool supports_images() const override { return vision_ != nullptr; }
+  bool supports_bus() const override { return true; }
+
+  std::vector<std::uint8_t> make_bus_test_wav(std::string_view preset) const override {
+    return encode_wav_16k(synthesize_test_clip(preset));
+  }
+
+  std::string default_bus_encoder_path() const override { return discover_default_whisper_path(); }
+
+  std::vector<std::pair<std::string, std::vector<float>>> make_bus_builtin_corpus(int seed = 42) const override {
+    auto items = synthesize_acoustic_corpus(seed);
+    std::vector<std::pair<std::string, std::vector<float>>> out;
+    out.reserve(items.size());
+    for (auto& it : items) out.emplace_back(std::move(it.text), std::move(it.pcm16k));
+    return out;
+  }
+
+  BusAdapterInfo set_bus_adapter(const std::string& adapter_path, const std::string& encoder_path = {}) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(bus_mutex_);
+    BusAdapterInfo info;
+    if (adapter_path.empty()) {
+      bus_adapter_.reset();
+      if (encoder_path.empty()) bus_encoder_.reset();
+      info.loaded = false;
+      info.encoder_loaded = bus_encoder_ != nullptr;
+      if (bus_encoder_) info.encoder_path = bus_encoder_->path();
+      info.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      return info;
+    }
+    try {
+      RidgeAdapter loaded = load_ridge_adapter(adapter_path);
+      std::string enc = !encoder_path.empty() ? encoder_path : loaded.info.encoder_path;
+      if (enc.empty() || !std::filesystem::exists(enc)) enc = discover_default_whisper_path();
+      if (!enc.empty()) {
+        if (!bus_encoder_ || bus_encoder_->path() != enc) {
+          const int pref = sidecar_device() >= 0 ? sidecar_device() : -1;
+          bus_encoder_ = std::make_unique<WhisperEncoder>(enc, pref);
+        }
+        loaded.info.encoder_path = bus_encoder_->path();
+        loaded.info.encoder_loaded = true;
+      } else {
+        loaded.info.encoder_loaded = (bus_encoder_ != nullptr);
+      }
+      loaded.info.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      info = loaded.info;
+      bus_adapter_ = std::make_unique<RidgeAdapter>(std::move(loaded));
+      return info;
+    } catch (const std::exception& e) {
+      info.loaded = false;
+      info.error = e.what();
+      return info;
+    }
+  }
+
+  BusAdapterInfo get_bus_adapter() const override {
+    std::lock_guard<std::mutex> lk(bus_mutex_);
+    if (bus_adapter_) {
+      BusAdapterInfo info = bus_adapter_->info;
+      info.encoder_loaded = bus_encoder_ != nullptr;
+      if (bus_encoder_) info.encoder_path = bus_encoder_->path();
+      return info;
+    }
+    BusAdapterInfo info;
+    info.encoder_loaded = bus_encoder_ != nullptr;
+    if (bus_encoder_) info.encoder_path = bus_encoder_->path();
+    else info.encoder_path = discover_default_whisper_path();
+    return info;
+  }
+
+  BusAudioEncodeResult encode_bus_audio(std::span<const float> pcm16k, int chunks = 1, bool placebo = false) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    BusAudioEncodeResult res;
+    res.chunks = std::clamp(chunks, 1, 8);
+    res.placebo = placebo;
+    res.duration_sec = double(pcm16k.size()) / 16000.0;
+    if (pcm16k.empty()) {
+      res.error = "audio buffer is empty";
+      return res;
+    }
+    std::lock_guard<std::mutex> lk(bus_mutex_);
+    if (!bus_adapter_) {
+      res.error = "no L5 audio Ridge adapter loaded (POST /v1/bus/adapter or fit one first)";
+      return res;
+    }
+    if (!bus_encoder_) {
+      std::string enc = bus_adapter_->info.encoder_path;
+      if (enc.empty() || !std::filesystem::exists(enc)) enc = discover_default_whisper_path();
+      if (enc.empty()) {
+        res.error = "no Whisper safetensors encoder found on disk";
+        return res;
+      }
+      const int pref = sidecar_device() >= 0 ? sidecar_device() : -1;
+      bus_encoder_ = std::make_unique<WhisperEncoder>(enc, pref);
+    }
+    try {
+      const int slots = bus_adapter_->info.slots;
+      const int d_in = bus_encoder_->d_model();
+      if (d_in != bus_adapter_->info.d_in) {
+        res.error = "encoder dim (" + std::to_string(d_in) + ") != adapter d_in (" +
+                    std::to_string(bus_adapter_->info.d_in) + ")";
+        return res;
+      }
+      std::vector<float> all_x;
+      all_x.reserve(std::size_t(res.chunks) * slots * d_in);
+      for (int c = 0; c < res.chunks; ++c) {
+        const std::size_t s0 = (std::size_t(c) * pcm16k.size()) / std::size_t(res.chunks);
+        const std::size_t s1 = std::max(s0 + 1, ((std::size_t(c + 1) * pcm16k.size()) / std::size_t(res.chunks)));
+        const std::size_t len = std::min(pcm16k.size() - s0, s1 - s0);
+        auto x_chunk = bus_encoder_->encode_slots(pcm16k.subspan(s0, len), slots);
+        all_x.insert(all_x.end(), x_chunk.begin(), x_chunk.end());
+      }
+      const int total_slots = res.chunks * slots;
+      float rms = 0.0f;
+      auto bf16 = bus_adapter_->project_bf16(all_x, total_slots, placebo, &rms);
+      res.patch.pos = 0;
+      res.patch.count = total_slots;
+      res.patch.layer = bus_adapter_->info.layer;
+      res.patch.point = bus_adapter_->info.point;
+      res.patch.bf16 = std::make_shared<std::vector<std::uint16_t>>(std::move(bf16));
+      res.l5_rms = rms;
+      res.ok = true;
+      res.encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      return res;
+    } catch (const std::exception& e) {
+      res.error = e.what();
+      return res;
+    }
+  }
+
+  BusAudioEncodeResult encode_bus_audio_bytes(std::span<const std::uint8_t> bytes, std::string_view format,
+                                              int chunks = 1, bool placebo = false) override {
+    std::string err;
+    std::vector<float> pcm = decode_audio_16k(bytes, format, err);
+    if (pcm.empty()) {
+      BusAudioEncodeResult r;
+      r.error = err.empty() ? "failed to decode audio bytes" : err;
+      return r;
+    }
+    return encode_bus_audio(pcm, chunks, placebo);
+  }
+
+  BusCaptureResult capture_bus(const BusCaptureRequest& req) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    BusCaptureResult res;
+    res.layer = req.layer;
+    res.point = req.point;
+    res.hidden = HIDDEN;
+    if (req.prompt_ids.empty()) {
+      res.error = "capture_bus: prompt_ids is empty";
+      return res;
+    }
+    const int target_layer = (req.point == PatchPoint::PostLayer) ? (req.layer + 1) : req.layer;
+    if (target_layer < 0 || target_layer >= LAYERS) {
+      res.error = "capture_bus: layer/point out of range (valid: layer 0..23 pre, 0..22 post)";
+      return res;
+    }
+    std::vector<int> positions = req.positions;
+    if (positions.empty()) {
+      positions.resize(req.prompt_ids.size());
+      for (std::size_t i = 0; i < positions.size(); ++i) positions[i] = int(i);
+    }
+    for (int p : positions) {
+      if (p < 0 || p >= int(req.prompt_ids.size())) {
+        res.error = "capture_bus: position out of range";
+        return res;
+      }
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    CUDA_CHECK(cudaSetDevice(device_));
+    sync_steering_if_dirty();
+    sync_lexotomy_if_dirty();
+    forget_state();
+    parked_.clear();
+
+    try {
+      State& st = rt_.state();
+      const cudaStream_t s = rt_.stream();
+      reset_state(st, s);
+      st.length = 0;
+
+      // Upload any patches attached to this capture request (supports oracle logit-margin probes!).
+      std::vector<DeviceBuffer> patch_bufs;
+      patch_bufs.reserve(req.patches.size());
+      for (const PromptPatch& pp : req.patches) {
+        if (!pp.bf16 || pp.count < 1 || pp.bf16->size() != std::size_t(pp.count) * HIDDEN) {
+          throw std::invalid_argument("capture_bus: invalid patch payload");
+        }
+        DeviceBuffer buf(pp.bf16->size() * sizeof(std::uint16_t));
+        buf.copy_from_host(pp.bf16->data(), buf.bytes);
+        patch_bufs.push_back(std::move(buf));
+      }
+
+      std::vector<float> all_captured(req.prompt_ids.size() * HIDDEN, 0.0f);
+      std::size_t cur_chunk_start = 0;
+      PrefillHook hook;
+      hook.on_layer_in = [&](int /*visit*/, int l, int p, const float* hid, int T, int H, cudaStream_t stream) {
+        if (l == target_layer && p == 0) {
+          CUDA_CHECK(cudaMemcpyAsync(all_captured.data() + cur_chunk_start * std::size_t(H), hid,
+                                     std::size_t(T) * std::size_t(H) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        }
+      };
+
+      const std::size_t chunk = std::size_t(options_.prefill_chunk);
+      std::vector<LayerPatch> chunk_patches;
+      for (std::size_t pos = 0; pos < req.prompt_ids.size(); pos += chunk) {
+        cur_chunk_start = pos;
+        const int T = int(std::min(chunk, req.prompt_ids.size() - pos));
+        chunk_patches.clear();
+        for (std::size_t pi = 0; pi < req.patches.size(); ++pi) {
+          const PromptPatch& pp = req.patches[pi];
+          const std::int64_t first = std::max<std::int64_t>(pp.pos, std::int64_t(pos));
+          const std::int64_t last = std::min<std::int64_t>(std::int64_t(pp.pos) + pp.count, std::int64_t(pos) + T);
+          if (first < last) {
+            chunk_patches.push_back(LayerPatch{
+                pp.layer, static_cast<int>(pp.point), int(first - std::int64_t(pos)), int(last - first),
+                static_cast<const __nv_bfloat16*>(patch_bufs[pi].p) + std::size_t(first - pp.pos) * HIDDEN});
+          }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, req.prompt_ids.data() + pos,
+                                   std::size_t(T) * sizeof(std::int32_t), cudaMemcpyHostToDevice, s));
+        prefiller_.run(st, static_cast<const std::int32_t*>(chunk_tokens_.p), T, int(pos),
+                       static_cast<float*>(logits_.p), nullptr, {}, &hook, chunk_patches);
+      }
+
+      std::vector<float> host_logits;
+      if (!req.logit_ids.empty() || true) {
+        host_logits.resize(UNPADDED_VOCAB);
+        CUDA_CHECK(cudaMemcpyAsync(host_logits.data(), logits_.p, std::size_t(UNPADDED_VOCAB) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, s));
+      }
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      forget_state();
+
+      res.rows = int(positions.size());
+      res.bf16.resize(std::size_t(res.rows) * HIDDEN);
+      for (std::size_t i = 0; i < positions.size(); ++i) {
+        const float* src = all_captured.data() + std::size_t(positions[i]) * HIDDEN;
+        std::uint16_t* dst = res.bf16.data() + i * HIDDEN;
+        for (int h = 0; h < HIDDEN; ++h) dst[h] = lex_f32_to_bf16(src[h]);
+      }
+
+      res.logit_values.reserve(req.logit_ids.size());
+      for (std::int32_t id : req.logit_ids) {
+        res.logit_values.push_back((id >= 0 && id < UNPADDED_VOCAB) ? host_logits[std::size_t(id)] : 0.0f);
+      }
+      // Top-8 next tokens
+      std::array<std::pair<float, std::int32_t>, 8> top;
+      top.fill({-1e30f, -1});
+      for (std::int32_t id = 0; id < UNPADDED_VOCAB; ++id) {
+        const float v = host_logits[std::size_t(id)];
+        if (v > top[7].first) {
+          top[7] = {v, id};
+          for (int k = 7; k > 0 && top[k].first > top[k - 1].first; --k) std::swap(top[k], top[k - 1]);
+        }
+      }
+      for (const auto& [v, id] : top) {
+        if (id >= 0) {
+          res.top_ids.push_back(id);
+          res.top_logits.push_back(v);
+        }
+      }
+      res.ok = true;
+      res.capture_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      return res;
+    } catch (const std::exception& e) {
+      forget_state();
+      res.error = e.what();
+      return res;
+    }
+  }
+
+  BusFitResult fit_bus_adapter(const BusFitRequest& req) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    BusFitResult res;
+    res.layer = req.layer;
+    res.point = req.point;
+    res.slots = std::max(1, req.slots);
+    res.label = req.label.empty() ? "whisper_l5_bus" : req.label;
+    res.adapter_path = req.out_path.empty() ? ("adapters/" + res.label + ".safetensors") : req.out_path;
+    if (req.samples.size() < 4) {
+      res.error = "fit_bus_adapter requires at least 4 paired samples";
+      return res;
+    }
+
+    try {
+      std::string enc = req.encoder_path;
+      if (enc.empty() || !std::filesystem::exists(enc)) enc = discover_default_whisper_path();
+      if (enc.empty()) {
+        res.error = "no Whisper model.safetensors found (cache openai/whisper-small.en or specify encoder_path)";
+        return res;
+      }
+      res.encoder_path = enc;
+
+      // Ensure encoder is loaded
+      int d_in = 0;
+      {
+        std::lock_guard<std::mutex> lk(bus_mutex_);
+        if (!bus_encoder_ || bus_encoder_->path() != enc) {
+          const int pref = sidecar_device() >= 0 ? sidecar_device() : -1;
+          bus_encoder_ = std::make_unique<WhisperEncoder>(enc, pref);
+        }
+        d_in = bus_encoder_->d_model();
+      }
+
+      const int n_clips = int(req.samples.size());
+      const int K = res.slots;
+      std::vector<float> X_all;
+      std::vector<float> Y_all;
+      X_all.reserve(std::size_t(n_clips) * K * d_in);
+      Y_all.reserve(std::size_t(n_clips) * K * HIDDEN);
+
+      double enc_ms = 0.0;
+      double cap_ms = 0.0;
+      for (const BusFitSample& s : req.samples) {
+        // 1) Audio -> frozen Whisper encoder -> [K, d_in]
+        const auto te0 = std::chrono::steady_clock::now();
+        std::vector<float> pcm;
+        if (!s.pcm16k.empty()) {
+          pcm = s.pcm16k;
+        } else if (!s.audio_path.empty()) {
+          std::ifstream f(s.audio_path, std::ios::binary);
+          if (!f) throw std::runtime_error("cannot read audio file: " + s.audio_path);
+          std::vector<std::uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+          std::string derr;
+          pcm = decode_audio_16k(raw, "", derr);
+          if (pcm.empty()) throw std::runtime_error(s.audio_path + ": " + derr);
+        } else {
+          throw std::invalid_argument("fit sample has neither pcm16k nor audio_path");
+        }
+        std::vector<float> x_slots;
+        {
+          std::lock_guard<std::mutex> lk(bus_mutex_);
+          x_slots = bus_encoder_->encode_slots(pcm, K);
+        }
+        enc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+        X_all.insert(X_all.end(), x_slots.begin(), x_slots.end());
+
+        // 2) Text prompt -> exact L5 target states -> adaptive pool span [span_begin, span_end) into [K, 2304]
+        const auto tc0 = std::chrono::steady_clock::now();
+        BusCaptureRequest creq;
+        creq.prompt_ids = s.prompt_ids;
+        creq.layer = req.layer;
+        creq.point = req.point;
+        const int sb = std::clamp(s.span_begin, 0, int(s.prompt_ids.size()) - 1);
+        const int se = std::clamp(s.span_end > sb ? s.span_end : int(s.prompt_ids.size()), sb + 1,
+                                  int(s.prompt_ids.size()));
+        creq.positions.reserve(std::size_t(se - sb));
+        for (int p = sb; p < se; ++p) creq.positions.push_back(p);
+        BusCaptureResult cres = capture_bus(creq);
+        if (!cres.ok) throw std::runtime_error("L5 capture failed: " + cres.error);
+        cap_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+
+        const int span_len = cres.rows;
+        std::vector<float> y_slots(std::size_t(K) * HIDDEN, 0.0f);
+        for (int k = 0; k < K; ++k) {
+          const int r0 = (k * span_len) / K;
+          const int r1 = std::max(r0 + 1, ((k + 1) * span_len) / K);
+          const float inv = 1.0f / float(r1 - r0);
+          float* dst = y_slots.data() + std::size_t(k) * HIDDEN;
+          for (int r = r0; r < r1; ++r) {
+            const std::uint16_t* src = cres.bf16.data() + std::size_t(r) * HIDDEN;
+            for (int h = 0; h < HIDDEN; ++h) dst[h] += lex_bf16_to_f32(src[h]);
+          }
+          for (int h = 0; h < HIDDEN; ++h) dst[h] *= inv;
+        }
+        Y_all.insert(Y_all.end(), y_slots.begin(), y_slots.end());
+      }
+
+      auto fit = fit_and_save_ridge_adapter(X_all, Y_all, n_clips, K, d_in, req.layer, req.point, req.ridge_alpha,
+                                            res.label, enc, res.adapter_path);
+      if (req.auto_load) {
+        std::lock_guard<std::mutex> lk(bus_mutex_);
+        fit.adapter.info.encoder_loaded = (bus_encoder_ != nullptr);
+        bus_adapter_ = std::make_unique<RidgeAdapter>(std::move(fit.adapter));
+      }
+      res.ok = true;
+      res.n_train = fit.n_train;
+      res.n_val = fit.n_val;
+      res.ridge_alpha = fit.alpha;
+      res.val_cos = fit.val_cos;
+      res.val_r2 = fit.val_r2;
+      res.encode_ms = enc_ms;
+      res.capture_ms = cap_ms;
+      res.solve_ms = fit.solve_ms;
+      res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      return res;
+    } catch (const std::exception& e) {
+      res.error = e.what();
+      return res;
+    }
+  }
 
   Runtime& runtime() { return rt_; }
   int device() const { return device_; }
+  int sidecar_device() const { return rt_.state().sidecar ? rt_.state().sidecar->sidecar_device() : -1; }
 
   void invalidate_state() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -260,6 +678,36 @@ class EngineGenerator final : public Generator {
     return steer_cfg_;
   }
 
+  LexotomyStats set_lexotomy(const LexotomyConfig& cfg) override {
+    {
+      std::lock_guard<std::mutex> ll(lex_mutex_);
+      lex_cfg_ = cfg;
+      lex_dirty_ = true;
+    }
+    // If no generation is currently holding mutex_, apply immediately for sub-millisecond feedback.
+    if (mutex_.try_lock()) {
+      std::lock_guard<std::mutex> lk(mutex_, std::adopt_lock);
+      CUDA_CHECK(cudaSetDevice(device_));
+      sync_lexotomy_if_dirty();
+      std::lock_guard<std::mutex> ll(lex_mutex_);
+      return lex_stats_;
+    }
+    std::lock_guard<std::mutex> ll(lex_mutex_);
+    LexotomyStats st = lex_stats_;
+    st.pending = true;
+    return st;
+  }
+
+  LexotomyConfig get_lexotomy() const override {
+    std::lock_guard<std::mutex> ll(lex_mutex_);
+    return lex_cfg_;
+  }
+
+  LexotomyStats get_lexotomy_stats() const override {
+    std::lock_guard<std::mutex> ll(lex_mutex_);
+    return lex_stats_;
+  }
+
   void prefill_with_hook(std::span<const std::int32_t> ids, const PrefillHook* hook, int* out_chunk_pos = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
     CUDA_CHECK(cudaSetDevice(device_));
@@ -317,6 +765,9 @@ class EngineGenerator final : public Generator {
         chunk_tokens_(std::size_t(options.prefill_chunk) * sizeof(std::int32_t)),
         logits_(std::size_t(UNPADDED_VOCAB) * sizeof(float)),
         token_(sizeof(std::int32_t)),
+        pen_history_(1024 * sizeof(std::int32_t)),
+        bias_ids_(1024 * sizeof(std::int32_t)),
+        bias_vals_(1024 * sizeof(float)),
         host_token_(sizeof(std::int32_t)) {
     if (options.prefill_chunk < 1) throw std::invalid_argument("prefill_chunk must be positive");
     CUDA_CHECK(cudaGetDevice(&device_));
@@ -355,6 +806,9 @@ class EngineGenerator final : public Generator {
       set_steering(sc);
       sync_steering_if_dirty();
     }
+    if (!options.audio_adapter.empty()) {
+      set_bus_adapter(options.audio_adapter.string(), options.audio_encoder.string());
+    }
     // parked conversations are best-effort: a device allocation that fails releases them and retries
     release_hook_ = add_release_hook([this] { return release_parked(); });
   }
@@ -390,6 +844,7 @@ class EngineGenerator final : public Generator {
     // when CUDA_DEVICE_ORDER=PCI_BUS_ID). Always bind the thread to the primary GPU where Runtime lives!
     CUDA_CHECK(cudaSetDevice(device_));
     sync_steering_if_dirty();
+    sync_lexotomy_if_dirty();
 
     auto t = std::chrono::steady_clock::now();
     try {
@@ -397,7 +852,7 @@ class EngineGenerator final : public Generator {
         const std::size_t tail = prompt.size() > 64 ? 64 : prompt.size();
         tap_streamer_->emit_tokens(TapPhase::Prefill, n, prompt.subspan(prompt.size() - tail, tail));
       }
-      prefill(prompt, full_prompt.images, stats);
+      prefill(prompt, full_prompt.images, full_prompt.patches, stats);
       stats.prompt_tokens = n;
       stats.image_tokens = image_tokens;
       std::function<bool(std::span<const std::int32_t>)> tap_on_tokens =
@@ -407,15 +862,27 @@ class EngineGenerator final : public Generator {
                   return on_tokens(toks);
                 })
               : on_tokens;
-      if (spec_) {
+      const bool explicit_penalties =
+          sampling.forced.empty() &&
+          (sampling.repetition_penalty != 1.0f || sampling.frequency_penalty != 0.0f ||
+           sampling.presence_penalty != 0.0f || sampling.dry_multiplier > 0.0f);
+      if (explicit_penalties) {
+        std::vector<std::int32_t> gen_tokens;
+        decode_penalized(false, 0, max_new_tokens, sampling, rng, stop_ids, tap_on_tokens, stats, t, gen_tokens, false);
+      } else if (spec_) {
         std::int32_t token = sample(static_cast<const float*>(logits_.p), sampling, rng);
         if (!sampling.forced.empty()) token = sampling.forced[0];
         stats.prefill_seconds = seconds_since(t);
         t = std::chrono::steady_clock::now();
         if (max_new_tokens > 0) {
           drafter_->set_seed(rng.seed);
+          SpecLoop::EscapeState escape;
           spec_->generate(token, max_new_tokens, sampling, rng, stop_ids, tap_on_tokens, stats, tokens_in_state_,
-                          tap_streamer_.get());
+                          tap_streamer_.get(), &escape);
+          if (escape.triggered && stats.generated_tokens < max_new_tokens) {
+            decode_penalized(true, escape.anchor, max_new_tokens - stats.generated_tokens, sampling, rng, stop_ids,
+                             tap_on_tokens, stats, t, escape.generated, true);
+          }
         }
       } else {
         decode(n, max_new_tokens, sampling, rng, stop_ids, tap_on_tokens, stats, t);
@@ -438,14 +905,16 @@ class EngineGenerator final : public Generator {
   }
 
  private:
-  // The images of a prompt lie inside it, in order and without overlap, and cover exactly its negative ids
-  // (an image token's id; anything else negative would index outside the embedding table). Returns their tokens.
+  // The images and latent patches of a prompt lie inside it, in order and without overlap, and together cover
+  // exactly its negative ids. Returns the image token count.
   int check_images(const Prompt& prompt) const {
     if (!prompt.images.empty() && !vision_) {
       throw std::invalid_argument("the prompt has images but the vision tower is not loaded (RuntimeOptions::vision)");
     }
     const std::int64_t n = std::int64_t(prompt.ids.size());
-    std::int64_t end = 0, tokens = 0;
+    std::int64_t end = 0, img_tokens = 0, patch_tokens = 0;
+    std::vector<std::pair<std::int64_t, std::int64_t>> spans;
+    spans.reserve(prompt.images.size() + prompt.patches.size());
     for (const PromptImage& image : prompt.images) {
       if (!image.rgb || image.height < 1 || image.width < 1 ||
           image.rgb->size() != std::size_t(image.height) * std::size_t(image.width) * 3) {
@@ -455,15 +924,38 @@ class EngineGenerator final : public Generator {
         throw std::invalid_argument("the prompt's images overlap, are out of order or lie outside the prompt");
       }
       end = std::int64_t(image.pos) + image.tokens();
-      tokens += image.tokens();
+      img_tokens += image.tokens();
+      spans.emplace_back(image.pos, end);
+    }
+    std::int64_t pend = 0;
+    for (const PromptPatch& pp : prompt.patches) {
+      if (!pp.bf16 || pp.count < 1 || pp.bf16->size() != std::size_t(pp.count) * HIDDEN) {
+        throw std::invalid_argument("a prompt latent patch has invalid payload size");
+      }
+      if (pp.layer < 0 || pp.layer >= LAYERS ||
+          (pp.point == PatchPoint::PostLayer && pp.layer >= LAYERS - 1)) {
+        throw std::invalid_argument("a prompt latent patch targets an out-of-range layer");
+      }
+      if (pp.pos < pend || std::int64_t(pp.pos) + pp.count > n) {
+        throw std::invalid_argument("the prompt's latent patches overlap, are out of order or lie outside the prompt");
+      }
+      pend = std::int64_t(pp.pos) + pp.count;
+      patch_tokens += pp.count;
+      spans.emplace_back(pp.pos, pend);
+    }
+    std::sort(spans.begin(), spans.end());
+    for (std::size_t i = 1; i < spans.size(); ++i) {
+      if (spans[i].first < spans[i - 1].second) {
+        throw std::invalid_argument("prompt images and latent patches overlap");
+      }
     }
     const std::int64_t negative = std::count_if(prompt.ids.begin(), prompt.ids.end(), [](std::int32_t id) { return id < 0; });
-    bool covered = negative == tokens;
-    for (const PromptImage& image : prompt.images) {
-      for (int k = 0; covered && k < image.tokens(); ++k) covered = prompt.ids[std::size_t(image.pos + k)] < 0;
+    bool covered = negative == (img_tokens + patch_tokens);
+    for (const auto& [b, e] : spans) {
+      for (std::int64_t p = b; covered && p < e; ++p) covered = prompt.ids[std::size_t(p)] < 0;
     }
-    if (!covered) throw std::invalid_argument("negative token ids of the prompt are not exactly its image tokens");
-    return int(tokens);
+    if (!covered) throw std::invalid_argument("negative token ids of the prompt are not exactly its image/latent tokens");
+    return int(img_tokens);
   }
 
   // After a failure anywhere in a request the device state may be ahead of or behind tokens_in_state_ (a step
@@ -512,15 +1004,36 @@ class EngineGenerator final : public Generator {
     std::int32_t token = rt_.chain_token(n);
     stats.prefill_seconds = seconds_since(t);
     t = std::chrono::steady_clock::now();
+    std::vector<std::int32_t> gen_tokens;
+    const bool watch_loops = sampling.repeat_guard && sampling.forced.empty();
+    if (watch_loops) gen_tokens.reserve(std::size_t(std::min(max_new_tokens, 2048)));
     for (int i = 0; i < max_new_tokens; ++i) {
       // `token` is at position n + i; its step is in flight unless it is the budget's last token
       const bool last = i + 1 == max_new_tokens;
       stats.generated_tokens = i + 1;
       const std::int32_t out[1] = {token};
       const bool go_on = on_tokens(out);
+      if (watch_loops) gen_tokens.push_back(token);
       if (last || is_stop(token) || !go_on) {
         if (!last) rt_.chain_undo(n + i);
         break;
+      }
+      if (watch_loops) {
+        const CycleMatch cm = detect_trailing_cycle(gen_tokens);
+        if (should_hard_stop(cm)) {
+          std::fprintf(stderr, "repeat_guard: hard-stopping degenerate loop (period=%d, repeats=%d)\n", cm.period,
+                       cm.repeats);
+          rt_.chain_undo(n + i);
+          break;
+        }
+        if (should_engage_escape(cm)) {
+          std::fprintf(stderr, "repeat_guard: cycle detected in decode (period=%d, repeats=%d); engaging DRY escape\n",
+                       cm.period, cm.repeats);
+          rt_.chain_undo(n + i);
+          decode_penalized(true, token, max_new_tokens - (i + 1), sampling, rng, stop_ids, on_tokens, stats, t,
+                           gen_tokens, true);
+          return;
+        }
       }
       tokens_in_state_.push_back(token);
       if (i + 2 < max_new_tokens) launch(n + i + 1);
@@ -529,6 +1042,101 @@ class EngineGenerator final : public Generator {
         tap_streamer_->emit_device(rt_.buffers(1).taps.data, 0, nullptr, TapPhase::Decode, token, n + i);
       }
       token = next_tok;
+    }
+  }
+
+  // Applies standard repetition/frequency/presence penalties and DRY/cycle-escape logit biases on GPU.
+  void apply_penalties_and_dry(float* logits_dev, const Sampling& sampling,
+                               const std::vector<std::int32_t>& gen_tokens, bool escape_mode) {
+    if (gen_tokens.empty()) return;
+    const cudaStream_t stream = rt_.stream();
+    if (sampling.repetition_penalty != 1.0f || sampling.frequency_penalty != 0.0f ||
+        sampling.presence_penalty != 0.0f) {
+      const int win = std::min<int>({int(gen_tokens.size()), std::max(1, sampling.penalty_window), 1024});
+      const std::int32_t* src = gen_tokens.data() + (gen_tokens.size() - std::size_t(win));
+      CUDA_CHECK(cudaMemcpyAsync(pen_history_.p, src, std::size_t(win) * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, stream));
+      head::apply_penalties(logits_dev, UNPADDED_VOCAB, static_cast<const std::int32_t*>(pen_history_.p), win,
+                            sampling.repetition_penalty, sampling.frequency_penalty, sampling.presence_penalty,
+                            stream);
+    }
+    if (sampling.dry_multiplier > 0.0f || escape_mode) {
+      const LogitBiasList biases = compute_dry_biases(gen_tokens, sampling, escape_mode, 1024);
+      if (!biases.ids.empty()) {
+        const int count = int(biases.ids.size());
+        CUDA_CHECK(cudaMemcpyAsync(bias_ids_.p, biases.ids.data(), std::size_t(count) * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(bias_vals_.p, biases.vals.data(), std::size_t(count) * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+        head::apply_logit_bias(logits_dev, UNPADDED_VOCAB, static_cast<const std::int32_t*>(bias_ids_.p),
+                               static_cast<const float*>(bias_vals_.p), count, stream);
+      }
+    }
+  }
+
+  // Width-1 CUDA-graph decode with exact GPU repetition/frequency/presence/DRY penalties and loop-guard escape.
+  // When `has_anchor` is true, resumes seamlessly after `SpecLoop` or pipelined `decode()` where `anchor` was
+  // already emitted to `on_tokens` and `gen_tokens` but has not yet been fed into `rt_`.
+  void decode_penalized(bool has_anchor, std::int32_t anchor, int remaining_tokens, const Sampling& sampling,
+                        head::SamplerRng& rng, std::span<const std::int32_t> stop_ids,
+                        const std::function<bool(std::span<const std::int32_t>)>& on_tokens, GenerateStats& stats,
+                        std::chrono::steady_clock::time_point& t, std::vector<std::int32_t>& gen_tokens,
+                        bool escape_mode) {
+    if (remaining_tokens <= 0) return;
+    auto is_stop = [&](std::int32_t tok) { return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end(); };
+    std::int32_t cur = anchor;
+    if (!has_anchor) {
+      float* init_logits = static_cast<float*>(logits_.p);
+      apply_penalties_and_dry(init_logits, sampling, gen_tokens, escape_mode);
+      cur = sample(init_logits, sampling, rng);
+      stats.prefill_seconds = seconds_since(t);
+      t = std::chrono::steady_clock::now();
+      stats.generated_tokens += 1;
+      gen_tokens.push_back(cur);
+      const std::int32_t out[1] = {cur};
+      const bool go_on = on_tokens(out);
+      --remaining_tokens;
+      if (remaining_tokens <= 0 || is_stop(cur) || !go_on) return;
+    }
+
+    while (remaining_tokens > 0) {
+      const int pos = int(tokens_in_state_.size());
+      const std::int32_t in_tok[1] = {cur};
+      rt_.set_inputs(in_tok, pos);
+      (void)rt_.run_step(1);
+      tokens_in_state_.push_back(cur);
+      if (tap_streamer_) {
+        tap_streamer_->emit_device(rt_.buffers(1).taps.data, 0, nullptr, TapPhase::Decode, cur, pos);
+      }
+
+      if (sampling.repeat_guard && !escape_mode) {
+        const CycleMatch cm = detect_trailing_cycle(gen_tokens);
+        if (should_engage_escape(cm)) {
+          std::fprintf(stderr, "repeat_guard: cycle detected (period=%d, repeats=%d); engaging DRY escape\n",
+                       cm.period, cm.repeats);
+          escape_mode = true;
+        }
+      }
+
+      float* step_logits = static_cast<float*>(rt_.buffers(1).logits.data);
+      apply_penalties_and_dry(step_logits, sampling, gen_tokens, escape_mode);
+      const std::int32_t next_tok = sample(step_logits, sampling, rng);
+
+      stats.generated_tokens += 1;
+      gen_tokens.push_back(next_tok);
+      const std::int32_t out[1] = {next_tok};
+      const bool go_on = on_tokens(out);
+      --remaining_tokens;
+      if (remaining_tokens <= 0 || is_stop(next_tok) || !go_on) break;
+      if (sampling.repeat_guard) {
+        const CycleMatch cm = detect_trailing_cycle(gen_tokens);
+        if (should_hard_stop(cm)) {
+          std::fprintf(stderr, "repeat_guard: hard-stopping persistent loop (period=%d, repeats=%d)\n", cm.period,
+                       cm.repeats);
+          break;
+        }
+      }
+      cur = next_tok;
     }
   }
 
@@ -548,7 +1156,8 @@ class EngineGenerator final : public Generator {
   // apart. The vision tower encodes an image when the first chunk that holds some of its tokens is reached
   // (images inside the reused prefix are not encoded again), and the Prefiller writes its rows over the
   // embeddings of its tokens; an image may span chunks.
-  void prefill(std::span<const std::int32_t> ids, std::span<const PromptImage> images, GenerateStats& stats) {
+  void prefill(std::span<const std::int32_t> ids, std::span<const PromptImage> images,
+               std::span<const PromptPatch> patches, GenerateStats& stats) {
     const std::vector<std::int32_t>& prev = tokens_in_state_;
     const std::size_t n = ids.size();
     const bool drafter_in_step = !drafter_ || drafter_->length() == int(prev.size());  // else a row is missing
@@ -595,7 +1204,20 @@ class EngineGenerator final : public Generator {
            std::size_t(images[next_image].pos) + std::size_t(images[next_image].tokens()) <= start) {
       ++next_image;  // inside the reused prefix
     }
+    // Upload active mid-layer latent patches intersecting [start, n) (typically ~18 KiB for K=4).
+    struct UploadedPatch {
+      const PromptPatch* patch;
+      DeviceBuffer rows;  // bf16 [count, HIDDEN]
+    };
+    std::vector<UploadedPatch> uploaded_patches;
+    for (const PromptPatch& pp : patches) {
+      if (std::size_t(pp.pos) + std::size_t(pp.count) <= start) continue;
+      DeviceBuffer buf(pp.bf16->size() * sizeof(std::uint16_t));
+      buf.copy_from_host(pp.bf16->data(), buf.bytes);
+      uploaded_patches.push_back(UploadedPatch{&pp, std::move(buf)});
+    }
     std::vector<EmbedRows> rows;
+    std::vector<LayerPatch> layer_patches;
     for (std::size_t s = start; s < n; s += chunk) {
       const int T = int(std::min(chunk, n - s));
       for (; next_image < images.size() && std::size_t(images[next_image].pos) < s + std::size_t(T); ++next_image) {
@@ -619,13 +1241,23 @@ class EngineGenerator final : public Generator {
                                    static_cast<const __nv_bfloat16*>(e.rows.p) + std::size_t(first - e.image->pos) * HIDDEN});
         }
       }
+      layer_patches.clear();
+      for (const UploadedPatch& up : uploaded_patches) {
+        const std::int64_t first = std::max<std::int64_t>(up.patch->pos, std::int64_t(s));
+        const std::int64_t last = std::min<std::int64_t>(std::int64_t(up.patch->pos) + up.patch->count, std::int64_t(s) + T);
+        if (first < last) {
+          layer_patches.push_back(LayerPatch{
+              up.patch->layer, static_cast<int>(up.patch->point), int(first - std::int64_t(s)), int(last - first),
+              static_cast<const __nv_bfloat16*>(up.rows.p) + std::size_t(first - up.patch->pos) * HIDDEN});
+        }
+      }
       CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, ids.data() + s, std::size_t(T) * sizeof(std::int32_t),
                                  cudaMemcpyHostToDevice, stream));
       Tensor taps;
       const bool need_taps = drafter_ != nullptr || tap_streamer_ != nullptr;
       if (need_taps) taps = rm(taps_.p, DType::BF16, {T, NUM_TAPS, HIDDEN});
       prefiller_.run(st, static_cast<const std::int32_t*>(chunk_tokens_.p), T, int(s), static_cast<float*>(logits_.p),
-                     need_taps ? &taps : nullptr, rows);
+                     need_taps ? &taps : nullptr, rows, nullptr, layer_patches);
       if (drafter_) {
         drafter_->note_tokens(ids.subspan(s, std::size_t(T)));  // the prompt's tokens join the drafter's shortlist
         drafter_->commit(taps, int(s));
@@ -635,7 +1267,7 @@ class EngineGenerator final : public Generator {
                                    int(s) + T - 1);
       }
     }
-    if (!encoded.empty()) CUDA_CHECK(cudaStreamSynchronize(stream));  // queued chunks read the rows freed here
+    if (!encoded.empty() || !uploaded_patches.empty()) CUDA_CHECK(cudaStreamSynchronize(stream));  // queued chunks read the rows freed here
     tokens_in_state_.assign(ids.begin(), ids.end());
     if (start < n) save_checkpoint();
     stats.reused_tokens = int(start);
@@ -823,6 +1455,217 @@ class EngineGenerator final : public Generator {
     parked_.clear();
   }
 
+  void sync_lexotomy_if_dirty() {
+    LexotomyConfig cfg;
+    {
+      std::lock_guard<std::mutex> ll(lex_mutex_);
+      if (!lex_dirty_) return;
+      cfg = lex_cfg_;
+      lex_dirty_ = false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    Weights& w = rt_.mutable_weights();
+    const cudaStream_t s = rt_.stream();
+    const bool wu_fp8 = w.unembed.fp8();
+    const std::size_t wu_row_bytes = std::size_t(HIDDEN) * (wu_fp8 ? 1 : 2);
+    const std::size_t we_row_bytes = std::size_t(HIDDEN) * 2;
+    auto valid_wu = [](std::int32_t id) { return id >= 0 && id < UNPADDED_VOCAB; };
+    auto valid_we = [](std::int32_t id) { return id >= 0 && id < VOCAB; };
+
+    // 1) Snapshot clean W_U FP8 scales once (800 KB host RAM)
+    if (wu_fp8 && orig_wu_scales_.empty()) {
+      orig_wu_scales_.resize(std::size_t(UNPADDED_VOCAB));
+      CUDA_CHECK(cudaMemcpyAsync(orig_wu_scales_.data(), w.unembed.scale.data,
+                                 orig_wu_scales_.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+      CUDA_CHECK(cudaStreamSynchronize(s));
+    }
+
+    auto read_wu_raw = [&](std::int32_t id, std::uint8_t* dst) {
+      CUDA_CHECK(cudaMemcpy(dst, static_cast<const std::uint8_t*>(w.unembed.w.data) + std::size_t(id) * wu_row_bytes,
+                            wu_row_bytes, cudaMemcpyDeviceToHost));
+    };
+    auto write_wu_raw = [&](std::int32_t id, const std::uint8_t* src) {
+      CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(w.unembed.w.data) + std::size_t(id) * wu_row_bytes, src,
+                                 wu_row_bytes, cudaMemcpyHostToDevice, s));
+    };
+    auto backup_wu_row = [&](std::int32_t id) -> const std::vector<std::uint8_t>& {
+      auto it = orig_wu_rows_.find(id);
+      if (it == orig_wu_rows_.end()) {
+        std::vector<std::uint8_t> buf(wu_row_bytes);
+        read_wu_raw(id, buf.data());
+        it = orig_wu_rows_.emplace(id, std::move(buf)).first;
+      }
+      return it->second;
+    };
+
+    auto read_we_row = [&](std::int32_t id, std::uint16_t* dst) {
+      if (w.embed_host.data()) {
+        std::memcpy(dst, w.embed_host.data() + std::size_t(id) * we_row_bytes, we_row_bytes);
+      } else {
+        CUDA_CHECK(cudaMemcpy(dst, static_cast<const std::uint8_t*>(w.embed.data) + std::size_t(id) * we_row_bytes,
+                              we_row_bytes, cudaMemcpyDeviceToHost));
+      }
+    };
+    auto write_we_row = [&](std::int32_t id, const std::uint16_t* src) {
+      if (w.embed_host.data()) {
+        std::memcpy(w.embed_host.data() + std::size_t(id) * we_row_bytes, src, we_row_bytes);
+      } else {
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(w.embed.data) + std::size_t(id) * we_row_bytes, src,
+                                   we_row_bytes, cudaMemcpyHostToDevice, s));
+      }
+    };
+    auto backup_we_row = [&](std::int32_t id) -> const std::vector<std::uint16_t>& {
+      auto it = orig_we_rows_.find(id);
+      if (it == orig_we_rows_.end()) {
+        std::vector<std::uint16_t> buf(HIDDEN);
+        read_we_row(id, buf.data());
+        it = orig_we_rows_.emplace(id, std::move(buf)).first;
+      }
+      return it->second;
+    };
+
+    // 2) Restore any previously modified W_U and W_E raw rows so edits are always exact & drift-free
+    for (std::int32_t id : active_wu_raw_ids_) {
+      auto it = orig_wu_rows_.find(id);
+      if (it != orig_wu_rows_.end()) write_wu_raw(id, it->second.data());
+    }
+    active_wu_raw_ids_.clear();
+
+    for (std::int32_t id : active_we_ids_) {
+      auto it = orig_we_rows_.find(id);
+      if (it != orig_we_rows_.end()) write_we_row(id, it->second.data());
+    }
+    active_we_ids_.clear();
+
+    std::unordered_set<std::int32_t> wu_touched, we_touched;
+    std::vector<float> cur_scales;
+    if (wu_fp8) cur_scales = orig_wu_scales_;
+
+    // Track BF16 W_U working rows when dense_fp8 is off
+    std::unordered_map<std::int32_t, std::vector<float>> bf16_wu_work;
+    auto get_bf16_wu = [&](std::int32_t id) -> std::vector<float>& {
+      auto it = bf16_wu_work.find(id);
+      if (it != bf16_wu_work.end()) return it->second;
+      const auto& raw = backup_wu_row(id);
+      const auto* b16 = reinterpret_cast<const std::uint16_t*>(raw.data());
+      std::vector<float> f(HIDDEN);
+      for (int i = 0; i < HIDDEN; ++i) f[i] = lex_bf16_to_f32(b16[i]);
+      return bf16_wu_work.emplace(id, std::move(f)).first->second;
+    };
+
+    std::unordered_map<std::int32_t, std::vector<float>> we_work;
+    auto get_we_f32 = [&](std::int32_t id) -> std::vector<float>& {
+      auto it = we_work.find(id);
+      if (it != we_work.end()) return it->second;
+      const auto& raw = backup_we_row(id);
+      std::vector<float> f(HIDDEN);
+      for (int i = 0; i < HIDDEN; ++i) f[i] = lex_bf16_to_f32(raw[i]);
+      return we_work.emplace(id, std::move(f)).first->second;
+    };
+
+    auto apply_wu_scale = [&](std::int32_t id, float alpha) {
+      if (!valid_wu(id)) return;
+      if (wu_fp8) {
+        cur_scales[std::size_t(id)] *= alpha;
+      } else {
+        auto& v = get_bf16_wu(id);
+        for (float& x : v) x *= alpha;
+      }
+      wu_touched.insert(id);
+    };
+
+    // 3) Apply 1-Row CoT Compute Dial on W_U[200010] (<|end_message|>)
+    if (std::abs(cfg.cot_alpha - 1.0f) > 1e-5f) {
+      apply_wu_scale(kCotEndMsgId, cfg.cot_alpha);
+    }
+
+    // 4) Apply 2-Row Dual-Interface CoT blend on W_E[200008] <- (1-b)*W_E[200008] + b*W_E[200004]
+    if (std::abs(cfg.cot_think_blend) > 1e-5f) {
+      const float b = std::clamp(cfg.cot_think_blend, 0.0f, 1.0f);
+      const std::vector<float> src_copy = get_we_f32(kCotTextId);
+      auto& dst = get_we_f32(kCotThinkId);
+      for (int i = 0; i < HIDDEN; ++i) dst[i] = (1.0f - b) * dst[i] + b * src_copy[i];
+      we_touched.insert(kCotThinkId);
+    }
+
+    // 5) Apply custom ops in order
+    for (const LexotomyOp& op : cfg.ops) {
+      if (op.kind == "wu_scale") {
+        for (std::int32_t id : op.ids) apply_wu_scale(id, op.alpha);
+      } else if (op.kind == "wu_graft") {
+        if (!valid_wu(op.src) || !valid_wu(op.dst)) continue;
+        if (wu_fp8) {
+          const auto& src_raw = backup_wu_row(op.src);
+          (void)backup_wu_row(op.dst);
+          write_wu_raw(op.dst, src_raw.data());
+          active_wu_raw_ids_.insert(op.dst);
+          const float src_sc = orig_wu_scales_[std::size_t(op.src)];
+          cur_scales[std::size_t(op.dst)] = src_sc * op.alpha;
+          cur_scales[std::size_t(op.src)] = src_sc * op.beta;
+        } else {
+          const std::vector<float> src_copy = get_bf16_wu(op.src);
+          auto& dst_v = get_bf16_wu(op.dst);
+          auto& src_v = get_bf16_wu(op.src);
+          for (int i = 0; i < HIDDEN; ++i) {
+            dst_v[i] = src_copy[i] * op.alpha;
+            src_v[i] = src_copy[i] * op.beta;
+          }
+        }
+        wu_touched.insert(op.src);
+        wu_touched.insert(op.dst);
+      } else if (op.kind == "we_scale") {
+        for (std::int32_t id : op.ids) {
+          if (!valid_we(id)) continue;
+          auto& v = get_we_f32(id);
+          for (float& x : v) x *= op.alpha;
+          we_touched.insert(id);
+        }
+      } else if (op.kind == "we_blend") {
+        if (!valid_we(op.src) || !valid_we(op.dst)) continue;
+        const float b = std::clamp(op.alpha, 0.0f, 1.0f);
+        const std::vector<float> src_copy = get_we_f32(op.src);
+        auto& dst_v = get_we_f32(op.dst);
+        for (int i = 0; i < HIDDEN; ++i) dst_v[i] = (1.0f - b) * dst_v[i] + b * src_copy[i];
+        we_touched.insert(op.dst);
+      }
+    }
+
+    // 6) Flush modified W_U and W_E rows to device/host memory
+    if (wu_fp8) {
+      CUDA_CHECK(cudaMemcpyAsync(w.unembed.scale.data, cur_scales.data(),
+                                 cur_scales.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    } else {
+      std::vector<std::uint16_t> row16(HIDDEN);
+      for (std::int32_t id : wu_touched) {
+        const auto& v = bf16_wu_work.at(id);
+        for (int i = 0; i < HIDDEN; ++i) row16[i] = lex_f32_to_bf16(v[i]);
+        write_wu_raw(id, reinterpret_cast<const std::uint8_t*>(row16.data()));
+        active_wu_raw_ids_.insert(id);
+      }
+    }
+
+    if (!we_touched.empty()) {
+      std::vector<std::uint16_t> row16(HIDDEN);
+      for (std::int32_t id : we_touched) {
+        const auto& v = we_work.at(id);
+        for (int i = 0; i < HIDDEN; ++i) row16[i] = lex_f32_to_bf16(v[i]);
+        write_we_row(id, row16.data());
+        active_we_ids_.insert(id);
+      }
+    }
+
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    forget_state();
+    parked_.clear();
+
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::lock_guard<std::mutex> ll(lex_mutex_);
+    lex_stats_.wu_rows_modified = int(wu_touched.size());
+    lex_stats_.we_rows_modified = int(we_touched.size());
+    lex_stats_.apply_ms = ms;
+    lex_stats_.pending = false;
+  }
+
   RuntimeOptions options_;
   mutable std::mutex steer_mutex_;
   SteeringConfig steer_cfg_;
@@ -830,6 +1673,15 @@ class EngineGenerator final : public Generator {
   std::vector<float> steer_gain_host_;
   std::int32_t steer_active_host_ = 0;
   bool steer_dirty_ = false;
+  mutable std::mutex lex_mutex_;
+  LexotomyConfig lex_cfg_;
+  LexotomyStats lex_stats_;
+  bool lex_dirty_ = false;
+  std::vector<float> orig_wu_scales_;
+  std::unordered_map<std::int32_t, std::vector<std::uint8_t>> orig_wu_rows_;
+  std::unordered_map<std::int32_t, std::vector<std::uint16_t>> orig_we_rows_;
+  std::unordered_set<std::int32_t> active_wu_raw_ids_;
+  std::unordered_set<std::int32_t> active_we_ids_;
   std::unique_ptr<Runtime> runtime_;
   Runtime& rt_;
   Prefiller prefiller_;
@@ -837,7 +1689,11 @@ class EngineGenerator final : public Generator {
   std::unique_ptr<SpecLoop> spec_;
   std::unique_ptr<TapStreamer> tap_streamer_;
   std::unique_ptr<VisionEncoder> vision_;  // image input (RuntimeOptions::vision)
+  mutable std::mutex bus_mutex_;
+  std::unique_ptr<WhisperEncoder> bus_encoder_;
+  std::unique_ptr<RidgeAdapter> bus_adapter_;
   DeviceBuffer chunk_tokens_, logits_, token_, taps_;
+  DeviceBuffer pen_history_, bias_ids_, bias_vals_;
   PinnedHostBuffer host_token_;
   // prompt checkpoint (save_checkpoint) and the prompt it holds (empty: none)
   DeviceBuffer checkpoint_;
@@ -1705,10 +2561,261 @@ class EsSessionImpl final : public EsSession {
   std::vector<std::vector<float>> anchor_base_logits_;
 };
 
+class ManagedEngineGenerator final : public Generator {
+ public:
+  explicit ManagedEngineGenerator(const RuntimeOptions& options) : options_(options) {
+    if (!options_.steering.empty() && std::abs(options_.steering_strength) > 1e-6f) {
+      SteeringLayerSpec sp;
+      sp.path = options_.steering.string();
+      sp.strength = options_.steering_strength;
+      steering_cfg_.layers.push_back(std::move(sp));
+    }
+    if (!options_.start_unloaded) load();
+  }
+
+  ~ManagedEngineGenerator() override {
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    loaded_.store(false, std::memory_order_release);
+    inner_.reset();
+  }
+
+  std::string model_id() const override {
+    return options_.ablation.empty() ? "inkling-2-mini" : "inkling-2-mini-abliterated";
+  }
+
+  int max_model_len() const override { return options_.max_ctx; }
+
+  bool supports_images() const override { return options_.vision; }
+  bool supports_bus() const override { return true; }
+
+  std::vector<std::uint8_t> make_bus_test_wav(std::string_view preset) const override {
+    return encode_wav_16k(synthesize_test_clip(preset));
+  }
+
+  std::string default_bus_encoder_path() const override { return discover_default_whisper_path(); }
+
+  std::vector<std::pair<std::string, std::vector<float>>> make_bus_builtin_corpus(int seed = 42) const override {
+    auto items = synthesize_acoustic_corpus(seed);
+    std::vector<std::pair<std::string, std::vector<float>>> out;
+    out.reserve(items.size());
+    for (auto& it : items) out.emplace_back(std::move(it.text), std::move(it.pcm16k));
+    return out;
+  }
+
+  BusAdapterInfo set_bus_adapter(const std::string& adapter_path, const std::string& encoder_path = {}) override {
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    bus_adapter_path_ = adapter_path;
+    bus_encoder_path_ = encoder_path;
+    has_bus_override_ = true;
+    if (inner_) return inner_->set_bus_adapter(adapter_path, encoder_path);
+    BusAdapterInfo info;
+    info.adapter_path = adapter_path;
+    info.encoder_path = encoder_path.empty() ? discover_default_whisper_path() : encoder_path;
+    info.loaded = false;
+    return info;
+  }
+
+  BusAdapterInfo get_bus_adapter() const override {
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    if (inner_) return inner_->get_bus_adapter();
+    BusAdapterInfo info;
+    info.adapter_path = bus_adapter_path_;
+    info.encoder_path = bus_encoder_path_.empty() ? discover_default_whisper_path() : bus_encoder_path_;
+    return info;
+  }
+
+  BusAudioEncodeResult encode_bus_audio(std::span<const float> pcm16k, int chunks = 1, bool placebo = false) override {
+    EngineGenerator* g = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(api_mutex_);
+      g = inner_.get();
+    }
+    if (!g) {
+      BusAudioEncodeResult r;
+      r.error = "model is unloaded";
+      return r;
+    }
+    return g->encode_bus_audio(pcm16k, chunks, placebo);
+  }
+
+  BusAudioEncodeResult encode_bus_audio_bytes(std::span<const std::uint8_t> bytes, std::string_view format,
+                                              int chunks = 1, bool placebo = false) override {
+    EngineGenerator* g = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(api_mutex_);
+      g = inner_.get();
+    }
+    if (!g) {
+      BusAudioEncodeResult r;
+      r.error = "model is unloaded";
+      return r;
+    }
+    return g->encode_bus_audio_bytes(bytes, format, chunks, placebo);
+  }
+
+  BusCaptureResult capture_bus(const BusCaptureRequest& req) override {
+    EngineGenerator* g = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(api_mutex_);
+      g = inner_.get();
+    }
+    if (!g) {
+      BusCaptureResult r;
+      r.error = "model is unloaded";
+      return r;
+    }
+    return g->capture_bus(req);
+  }
+
+  BusFitResult fit_bus_adapter(const BusFitRequest& req) override {
+    EngineGenerator* g = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(api_mutex_);
+      g = inner_.get();
+    }
+    if (!g) {
+      BusFitResult r;
+      r.error = "model is unloaded";
+      return r;
+    }
+    BusFitResult out = g->fit_bus_adapter(req);
+    if (out.ok && req.auto_load) {
+      std::lock_guard<std::mutex> lock(api_mutex_);
+      bus_adapter_path_ = out.adapter_path;
+      bus_encoder_path_ = out.encoder_path;
+      has_bus_override_ = true;
+    }
+    return out;
+  }
+
+  bool is_loaded() const override { return loaded_.load(std::memory_order_acquire); }
+
+  void load() override {
+    if (loaded_.load(std::memory_order_acquire)) return;
+    std::unique_ptr<EngineGenerator> fresh;
+    try {
+      fresh = std::make_unique<EngineGenerator>(options_);
+    } catch (...) {
+      // Clean up any partial CUDA context left behind by a failed load (e.g. OOM) so VRAM stays free.
+      int count = 0;
+      if (cudaGetDeviceCount(&count) == cudaSuccess && count > 0) {
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess) (void)cudaDeviceReset();
+        if (options_.kv_sidecar && count > 1) {
+          for (int d = 0; d < count; ++d) {
+            if (d != cur_dev && cudaSetDevice(d) == cudaSuccess) (void)cudaDeviceReset();
+          }
+        }
+        ingine::bump_cuda_device_epoch();
+      }
+      throw;
+    }
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    if (has_steering_override_) fresh->set_steering(steering_cfg_);
+    if (has_lexotomy_override_) lexotomy_stats_ = fresh->set_lexotomy(lexotomy_cfg_);
+    if (has_bus_override_) fresh->set_bus_adapter(bus_adapter_path_, bus_encoder_path_);
+    primary_device_ = fresh->device();
+    sidecar_device_ = fresh->sidecar_device();
+    inner_ = std::move(fresh);
+    loaded_.store(true, std::memory_order_release);
+  }
+
+  void unload() override {
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    if (!inner_) {
+      loaded_.store(false, std::memory_order_release);
+      return;
+    }
+    const int pri = primary_device_;
+    const int sc = sidecar_device_;
+    loaded_.store(false, std::memory_order_release);
+    inner_.reset();
+    primary_device_ = -1;
+    sidecar_device_ = -1;
+    // Destroy this process's CUDA primary context(s) so 100% of VRAM (0 MiB) is returned to the driver.
+    if (pri >= 0 && cudaSetDevice(pri) == cudaSuccess) (void)cudaDeviceReset();
+    if (sc >= 0 && sc != pri && cudaSetDevice(sc) == cudaSuccess) (void)cudaDeviceReset();
+    ingine::bump_cuda_device_epoch();
+  }
+
+  GenerateStats generate(std::span<const std::int32_t> prompt, int max_new_tokens, const Sampling& sampling,
+                         std::span<const std::int32_t> stop_ids,
+                         const std::function<bool(std::span<const std::int32_t>)>& on_tokens) override {
+    return generate(Prompt{prompt, {}}, max_new_tokens, sampling, stop_ids, on_tokens);
+  }
+
+  GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+                         std::span<const std::int32_t> stop_ids,
+                         const std::function<bool(std::span<const std::int32_t>)>& on_tokens) override {
+    EngineGenerator* g = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(api_mutex_);
+      g = inner_.get();
+    }
+    if (!g) throw std::runtime_error("model is unloaded");
+    return g->generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens);
+  }
+
+  void set_steering(const SteeringConfig& cfg) override {
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    steering_cfg_ = cfg;
+    has_steering_override_ = true;
+    if (inner_) inner_->set_steering(cfg);
+  }
+
+  SteeringConfig get_steering() const override {
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    if (inner_) return inner_->get_steering();
+    return steering_cfg_;
+  }
+
+  LexotomyStats set_lexotomy(const LexotomyConfig& cfg) override {
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    lexotomy_cfg_ = cfg;
+    has_lexotomy_override_ = true;
+    if (inner_) {
+      lexotomy_stats_ = inner_->set_lexotomy(cfg);
+      return lexotomy_stats_;
+    }
+    LexotomyStats pending;
+    pending.pending = true;
+    lexotomy_stats_ = pending;
+    return pending;
+  }
+
+  LexotomyConfig get_lexotomy() const override {
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    if (inner_) return inner_->get_lexotomy();
+    return lexotomy_cfg_;
+  }
+
+  LexotomyStats get_lexotomy_stats() const override {
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    if (inner_) return inner_->get_lexotomy_stats();
+    return lexotomy_stats_;
+  }
+
+ private:
+  RuntimeOptions options_;
+  mutable std::mutex api_mutex_;
+  std::unique_ptr<EngineGenerator> inner_;
+  std::atomic<bool> loaded_{false};
+  int primary_device_ = -1;
+  int sidecar_device_ = -1;
+  bool has_steering_override_ = false;
+  SteeringConfig steering_cfg_;
+  bool has_lexotomy_override_ = false;
+  LexotomyConfig lexotomy_cfg_;
+  LexotomyStats lexotomy_stats_;
+  bool has_bus_override_ = false;
+  std::string bus_adapter_path_;
+  std::string bus_encoder_path_;
+};
+
 }  // namespace
 
 std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
-  return std::make_unique<EngineGenerator>(options);
+  return std::make_unique<ManagedEngineGenerator>(options);
 }
 
 std::unique_ptr<Generator> make_generator(const RuntimeOptions& options, Weights weights, Ablation ablation) {

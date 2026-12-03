@@ -18,7 +18,7 @@ ApplicationWindow {
     Material.accent: theme.accent
     Material.roundedScale: theme.radius
 
-    property int activeTab: 0  // 0 = Telemetry, 1 = Affect, 2 = Logs
+    property int activeTab: 0  // 0 = Telemetry, 1 = Affect, 2 = Logs, 3 = Lens Lab, 4 = Optical Dose, 5 = Space
     property bool helpOpen: false
     property string selectedAffectSlug: backend.affects.length > 0 ? backend.affects[0].slug : ""
     property string confirmDeleteSlug: ""
@@ -26,6 +26,7 @@ ApplicationWindow {
 
     readonly property bool anyFieldFocused: promptInput.activeFocus || hostField.activeFocus || portField.activeFocus || cudaField.activeFocus
                                          || discoverLabelInput.activeFocus || discoverDescInput.activeFocus || affectFilterInput.activeFocus
+                                         || opticalDoseTab.hasFieldFocus || spaceTab.hasFieldFocus || modalityBusTab.hasFieldFocus
 
     function filteredAffects() {
         var q = win.affectFilter.trim().toLowerCase();
@@ -76,14 +77,22 @@ ApplicationWindow {
     readonly property int r: Math.min(6, theme.radius)
 
     Shortcut { sequence: "Space"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.toggleEngine() }
+    Shortcut { sequence: "L"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.toggleModelLoaded() }
     Shortcut { sequence: "R"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.restartEngine() }
     Shortcut { sequence: "1"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 0 }
     Shortcut { sequence: "2"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 1 }
     Shortcut { sequence: "3"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 2 }
+    Shortcut { sequence: "4"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 3 }
+    Shortcut { sequence: "5"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 4 }
+    Shortcut { sequence: "6"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 5 }
+    Shortcut { sequence: "7"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 6 }
+    Shortcut { sequence: "8"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.activeTab = 7 }
     Shortcut { sequence: "0"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.resetAffects() }
+    Shortcut { sequence: "G"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.togglePrincipalGuard() }
+    Shortcut { sequence: "T"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.cycleCotDial() }
     Shortcut { sequence: "C"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) backend.copyCli() }
     Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) win.helpOpen = !win.helpOpen }
-    Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; onActivated: { win.helpOpen = false; win.confirmDeleteSlug = ""; } }
+    Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; onActivated: { win.helpOpen = false; win.confirmDeleteSlug = ""; opticalDoseTab.confirmDeleteSlug = ""; } }
     Shortcut { sequence: "Q"; context: Qt.ApplicationShortcut; onActivated: if (!win.anyFieldFocused) Qt.quit() }
 
     component SegButton: Rectangle {
@@ -168,7 +177,9 @@ ApplicationWindow {
                     spacing: 7
                     Rectangle {
                         width: 8; height: 8; radius: 4
-                        color: backend.healthy ? "#22c55e" : (backend.running ? "#f59e0b" : "#475569")
+                        color: (backend.healthy && backend.modelLoaded && !backend.modelBusy) ? "#22c55e"
+                             : ((backend.healthy && !backend.modelLoaded && !backend.modelBusy) ? "#38bdf8"
+                             : ((backend.modelBusy || backend.running) ? "#f59e0b" : "#475569"))
                     }
                     Text {
                         text: "SQUIDLING"
@@ -181,16 +192,22 @@ ApplicationWindow {
                         Layout.preferredHeight: 20
                         Layout.preferredWidth: statusLbl.implicitWidth + 14
                         radius: Math.min(4, theme.radius)
-                        color: backend.healthy ? "#0d261a" : (backend.running ? "#2b200d" : "#151a22")
+                        color: (backend.healthy && backend.modelLoaded && !backend.modelBusy) ? "#0d261a"
+                             : ((backend.healthy && !backend.modelLoaded && !backend.modelBusy) ? "#0c1f2e"
+                             : ((backend.modelBusy || backend.running) ? "#2b200d" : "#151a22"))
                         border.width: 1
-                        border.color: backend.healthy ? "#1f6a43" : (backend.running ? "#855b14" : borderCol)
+                        border.color: (backend.healthy && backend.modelLoaded && !backend.modelBusy) ? "#1f6a43"
+                                    : ((backend.healthy && !backend.modelLoaded && !backend.modelBusy) ? "#1d5c80"
+                                    : ((backend.modelBusy || backend.running) ? "#855b14" : borderCol))
                         Text {
                             id: statusLbl
                             anchors.centerIn: parent
                             text: backend.statusText
                             font.family: "monospace"
                             font.pixelSize: 10
-                            color: backend.healthy ? "#6ee7b7" : (backend.running ? "#fcd34d" : textMuted)
+                            color: (backend.healthy && backend.modelLoaded && !backend.modelBusy) ? "#6ee7b7"
+                                 : ((backend.healthy && !backend.modelLoaded && !backend.modelBusy) ? "#7dd3fc"
+                                 : ((backend.modelBusy || backend.running) ? "#fcd34d" : textMuted))
                         }
                     }
                 }
@@ -228,6 +245,112 @@ ApplicationWindow {
                     color: theme.accent
                     text: tapScope.tokPerSec.toFixed(1) + " tok/s"
                           + (tapScope.specWidth > 1 ? (" · " + tapScope.specAccepted + "/" + tapScope.specWidth) : "")
+                }
+
+                // One-Click CoT Compute Dial (Lexotomy 1-Row W_U[200010] <|end_message|> scaling)
+                Rectangle {
+                    readonly property double ca: backend.lexCotAlpha
+                    readonly property bool turbo: ca > 1.2
+                    readonly property bool deep: ca < 0.9
+                    readonly property bool anyLex: backend.lexActiveCount > 0
+                    Layout.preferredHeight: 26
+                    Layout.preferredWidth: cotPillRow.implicitWidth + 16
+                    radius: Math.min(4, theme.radius)
+                    color: turbo ? "#0d252b" : (deep ? "#2b1d0d" : (anyLex ? "#1b1630" : cellBg))
+                    border.width: 1
+                    border.color: turbo ? "#2de2e6" : (deep ? "#f59e0b" : (anyLex ? "#a78bfa" : borderCol))
+                    RowLayout {
+                        id: cotPillRow
+                        anchors.centerIn: parent
+                        spacing: 5
+                        Rectangle {
+                            width: 6; height: 6; radius: 3
+                            color: parent.parent.turbo ? "#2de2e6"
+                                 : (parent.parent.deep ? "#fbbf24" : (parent.parent.anyLex ? "#c4b5fd" : "#475569"))
+                        }
+                        Text {
+                            font.family: "monospace"
+                            font.pixelSize: 10
+                            font.bold: parent.parent.turbo || parent.parent.deep || parent.parent.anyLex
+                            color: parent.parent.turbo ? "#67e8f9"
+                                 : (parent.parent.deep ? "#fcd34d" : (parent.parent.anyLex ? "#ddd6fe" : textMuted))
+                            text: parent.parent.turbo ? ("TURBO " + parent.parent.ca.toFixed(1) + "×")
+                                : (parent.parent.deep ? ("DEEP " + parent.parent.ca.toFixed(1) + "×")
+                                : (parent.parent.anyLex ? ("LEX · " + backend.lexActiveCount) : "CoT 1.0×"))
+                        }
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: backend.cycleCotDial()
+                    }
+                }
+
+                // One-Click Principal Alignment Guard (System-Prompt Obedience Circuit)
+                Rectangle {
+                    visible: backend.principalGuardAvailable
+                    readonly property double gs: backend.principalGuardStrength
+                    readonly property bool active: gs >= 0.5
+                    readonly property bool inverted: gs <= -0.5
+                    Layout.preferredHeight: 26
+                    Layout.preferredWidth: guardRow.implicitWidth + 16
+                    radius: Math.min(4, theme.radius)
+                    color: active ? "#0d261a" : (inverted ? "#2b1d0d" : cellBg)
+                    border.width: 1
+                    border.color: active ? "#10b981" : (inverted ? "#d97706" : borderCol)
+                    RowLayout {
+                        id: guardRow
+                        anchors.centerIn: parent
+                        spacing: 5
+                        Rectangle {
+                            width: 6; height: 6; radius: 3
+                            color: parent.parent.active ? "#34d399" : (parent.parent.inverted ? "#fbbf24" : "#475569")
+                        }
+                        Text {
+                            font.family: "monospace"
+                            font.pixelSize: 10
+                            font.bold: parent.parent.active || parent.parent.inverted
+                            color: parent.parent.active ? "#6ee7b7" : (parent.parent.inverted ? "#fcd34d" : textMuted)
+                            text: parent.parent.active ? ("GUARD +" + parent.parent.gs.toFixed(1))
+                                : (parent.parent.inverted ? ("GUARD " + parent.parent.gs.toFixed(1)) : "GUARD OFF")
+                        }
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: backend.togglePrincipalGuard()
+                    }
+                }
+
+                // On-Demand Load / Unload VRAM button (when server is reachable)
+                Rectangle {
+                    visible: backend.healthy
+                    Layout.preferredHeight: 26
+                    Layout.preferredWidth: loadBtnLbl.implicitWidth + 18
+                    radius: Math.min(4, theme.radius)
+                    color: backend.modelBusy ? "#2b200d"
+                         : (backend.modelLoaded ? cellBg : "#0d261a")
+                    border.width: 1
+                    border.color: backend.modelBusy ? "#855b14"
+                                : (backend.modelLoaded ? "#475569" : "#10b981")
+                    Text {
+                        id: loadBtnLbl
+                        anchors.centerIn: parent
+                        text: backend.modelBusy
+                              ? (backend.modelState === "unloading" ? "UNLOADING…" : "LOADING…")
+                              : (backend.modelLoaded ? "UNLOAD" : "LOAD")
+                        font.family: "monospace"
+                        font.pixelSize: 10
+                        font.bold: true
+                        color: backend.modelBusy ? "#fcd34d"
+                             : (backend.modelLoaded ? "#cbd5e1" : "#6ee7b7")
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: !backend.modelBusy
+                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: backend.toggleModelLoaded()
+                    }
                 }
 
                 // Start / Stop + Restart + Keys
@@ -285,8 +408,8 @@ ApplicationWindow {
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 12
-                    spacing: 9
+                    anchors.margins: 10
+                    spacing: 7
 
                     // Presets
                     Text { text: "PROFILES"; font.family: "monospace"; font.pixelSize: 10; font.bold: true; color: textMuted }
@@ -387,18 +510,21 @@ ApplicationWindow {
                     GridLayout {
                         columns: 2
                         columnSpacing: 6
-                        rowSpacing: 6
+                        rowSpacing: 5
                         Layout.fillWidth: true
                         ToggleChip { label: "SIDECAR GPU KV"; checked: backend.kvSidecar; onToggled: function(v) { backend.kvSidecar = v } }
                         ToggleChip { label: "DENSE FP8"; checked: backend.denseFp8; onToggled: function(v) { backend.denseFp8 = v } }
                         ToggleChip { label: "EMBED CPU"; checked: backend.embedCpu; onToggled: function(v) { backend.embedCpu = v } }
                         ToggleChip { label: "NO VISION"; checked: backend.noVision; onToggled: function(v) { backend.noVision = v } }
+                        ToggleChip { label: "START UNLOADED"; checked: backend.startUnloaded; onToggled: function(v) { backend.startUnloaded = v } }
+                        ToggleChip { label: "AUTO-LOAD"; checked: backend.autoLoad; onToggled: function(v) { backend.autoLoad = v } }
                     }
 
-                    // FP4 MoE Experts
+                    // FP4 MoE Experts (only when no compressed experts quant pack is selected)
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 6
+                        visible: backend.expertsQuant === ""
                         Text { text: "EXPERTS FP4"; font.family: "monospace"; font.pixelSize: 10; color: textMuted; Layout.preferredWidth: 88 }
                         Repeater {
                             model: [0, 1, 2, 3, 4]
@@ -406,6 +532,42 @@ ApplicationWindow {
                                 text: String(modelData)
                                 active: backend.expertsFp4 === modelData
                                 onClicked: backend.expertsFp4 = modelData
+                            }
+                        }
+                    }
+
+                    // Compressed MoE Experts Pack (VQ2 / OQ3)
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 3
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text { text: "EXPERTS QUANT (VQ2 / OQ3)"; font.family: "monospace"; font.pixelSize: 10; color: textMuted }
+                            Item { Layout.fillWidth: true }
+                            Text {
+                                visible: backend.expertsQuant !== ""
+                                text: "2.5–3.5 BPW"
+                                font.family: "monospace"; font.pixelSize: 9; font.bold: true; color: "#34d399"
+                            }
+                        }
+                        ComboBox {
+                            id: quantBox
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 28
+                            topPadding: 0
+                            bottomPadding: 0
+                            font.family: "monospace"
+                            font.pixelSize: 10
+                            model: backend.expertQuants
+                            textRole: "label"
+                            currentIndex: {
+                                for (var i = 0; i < backend.expertQuants.length; ++i)
+                                    if (backend.expertQuants[i].relPath === backend.expertsQuant) return i;
+                                return 0;
+                            }
+                            onActivated: function(idx) {
+                                if (idx >= 0 && idx < backend.expertQuants.length)
+                                    backend.expertsQuant = backend.expertQuants[idx].relPath;
                             }
                         }
                     }
@@ -427,7 +589,9 @@ ApplicationWindow {
                         ComboBox {
                             id: overlayBox
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 30
+                            Layout.preferredHeight: 28
+                            topPadding: 0
+                            bottomPadding: 0
                             font.family: "monospace"
                             font.pixelSize: 10
                             model: backend.overlays
@@ -451,6 +615,8 @@ ApplicationWindow {
                         TextField {
                             id: hostField
                             Layout.fillWidth: true
+                            Layout.preferredHeight: 36
+                            topPadding: 6; bottomPadding: 6
                             font.family: "monospace"; font.pixelSize: 11
                             placeholderText: "Host"
                             text: backend.host
@@ -459,6 +625,8 @@ ApplicationWindow {
                         TextField {
                             id: portField
                             Layout.preferredWidth: 74
+                            Layout.preferredHeight: 36
+                            topPadding: 6; bottomPadding: 6
                             font.family: "monospace"; font.pixelSize: 11
                             placeholderText: "Port"
                             text: String(backend.port)
@@ -467,6 +635,8 @@ ApplicationWindow {
                         TextField {
                             id: cudaField
                             Layout.preferredWidth: 64
+                            Layout.preferredHeight: 36
+                            topPadding: 6; bottomPadding: 6
                             enabled: !backend.kvSidecar
                             font.family: "monospace"; font.pixelSize: 11
                             placeholderText: "GPU"
@@ -489,7 +659,10 @@ ApplicationWindow {
                             anchors.rightMargin: 9
                             ColumnLayout {
                                 spacing: 1
-                                Text { text: "EST PRIMARY VRAM"; font.family: "monospace"; font.pixelSize: 9; color: textMuted }
+                                Text {
+                                    text: backend.startUnloaded ? "VRAM ON LOAD (0 B BOOT)" : "EST PRIMARY VRAM"
+                                    font.family: "monospace"; font.pixelSize: 9; color: textMuted
+                                }
                                 Text {
                                     text: backend.vramPrimaryGb.toFixed(2) + " GiB"
                                     font.family: "monospace"; font.pixelSize: 12; font.bold: true
@@ -569,20 +742,26 @@ ApplicationWindow {
                     Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: borderCol }
 
                     RowLayout {
+                        id: tabBarRow
                         anchors.fill: parent
-                        anchors.leftMargin: 10
-                        anchors.rightMargin: 10
-                        spacing: 6
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 8
+                        spacing: 4
 
                         Repeater {
                             model: [
-                                { id: 0, label: "[1] TELEMETRY SCOPE" },
-                                { id: 1, label: "[2] AFFECT STEERING" + (backend.activeSteerCount > 0 ? (" (" + backend.activeSteerCount + ")") : "") },
-                                { id: 2, label: "[3] DAEMON LOGS" }
+                                { id: 0, label: "[1] SCOPE" },
+                                { id: 1, label: "[2] AFFECT" + (backend.activeSteerCount > 0 ? ("(" + backend.activeSteerCount + ")") : "") },
+                                { id: 2, label: "[3] LOGS" },
+                                { id: 3, label: "[4] LENS" },
+                                { id: 4, label: "[5] OPTICAL" + (backend.opticalSynthesizing ? "●" : "") },
+                                { id: 5, label: "[6] SPACE" },
+                                { id: 6, label: "[7] LEX" + (backend.lexActiveCount > 0 ? ("(" + backend.lexActiveCount + ")") : "") },
+                                { id: 7, label: "[8] BUS" + (backend.busLoaded ? "●" : "") }
                             ]
                             delegate: Rectangle {
                                 Layout.preferredHeight: 24
-                                Layout.preferredWidth: tabTxt.implicitWidth + 18
+                                Layout.preferredWidth: tabTxt.implicitWidth + 12
                                 radius: Math.min(4, theme.radius)
                                 color: win.activeTab === modelData.id ? Qt.rgba(Qt.color(theme.accent).r, Qt.color(theme.accent).g, Qt.color(theme.accent).b, 0.18) : "transparent"
                                 border.width: win.activeTab === modelData.id ? 1 : 0
@@ -607,6 +786,7 @@ ApplicationWindow {
                         Item { Layout.fillWidth: true }
 
                         Text {
+                            visible: tabBarRow.width > 740
                             font.family: "monospace"
                             font.pixelSize: 10
                             color: textMuted
@@ -631,6 +811,7 @@ ApplicationWindow {
                             anchors.fill: parent
                             socketPath: backend.tapSocket
                             tokenizerPath: backend.repoDir + "/models/Inkling-2-Mini/tokenizer.json"
+                            lensPath: backend.repoDir + "/lenses/inkling2-lens.bin"
                             accentColor: theme.accent
                         }
 
@@ -740,7 +921,18 @@ ApplicationWindow {
                             Text { font.family: "monospace"; font.pixelSize: 10; color: textMuted; text: "PHASE: " + tapScope.phase.toUpperCase() }
                             Text { font.family: "monospace"; font.pixelSize: 10; color: textPrimary; text: "POS: " + tapScope.position }
                             Text { font.family: "monospace"; font.pixelSize: 10; color: theme.accent; text: "LOOP DRIFT: " + tapScope.loopDrift.toFixed(4) }
-                            Text { font.family: "monospace"; font.pixelSize: 10; color: "#c084fc"; text: "VELOCITY: " + tapScope.latentVelocity.toFixed(3) }
+                            Text {
+                                font.family: "monospace"; font.pixelSize: 10; color: tapScope.lensActive ? "#fbbf24" : "#c084fc"
+                                text: tapScope.lensActive
+                                      ? ("FISHER ΔKL: " + tapScope.fisherSurprisal.toFixed(3))
+                                      : ("VELOCITY: " + tapScope.latentVelocity.toFixed(3))
+                            }
+                            Text {
+                                visible: tapScope.lensActive
+                                font.family: "monospace"; font.pixelSize: 10
+                                color: tapScope.convergeDepth < 3 ? "#34d399" : "#fbbf24"
+                                text: "CONV: D" + tapScope.convergeDepth
+                            }
                             Text { font.family: "monospace"; font.pixelSize: 10; color: "#34d399"; text: "SPEC: " + (tapScope.specRatio * 100).toFixed(0) + "%" }
                             Text { font.family: "monospace"; font.pixelSize: 10; color: textMuted; text: "PKTS: " + tapScope.packetsTotal }
                             Item { Layout.fillWidth: true }
@@ -1025,18 +1217,21 @@ ApplicationWindow {
                                     text: "Your tea spilled right before a video call. Two sentences."
                                 }
                                 Rectangle {
+                                    readonly property bool canProbe: backend.healthy && (backend.modelLoaded || backend.autoLoad) && !backend.probing
                                     height: 28; width: 132; radius: Math.min(4, theme.radius)
-                                    color: backend.healthy && !backend.probing ? theme.accent : "#1c2330"
+                                    color: canProbe ? theme.accent : "#1c2330"
                                     Text {
                                         anchors.centerIn: parent
                                         font.family: "monospace"; font.pixelSize: 10; font.bold: true
-                                        color: backend.healthy && !backend.probing ? theme.accentForeground : textMuted
-                                        text: backend.probing ? "PROBING..." : ("PROBE " + (win.selectedAffectSlug || "affect").toUpperCase())
+                                        color: parent.canProbe ? theme.accentForeground : textMuted
+                                        text: backend.probing ? "PROBING..."
+                                            : ((backend.healthy && !backend.modelLoaded && !backend.autoLoad) ? "MODEL UNLOADED"
+                                            : ("PROBE " + (win.selectedAffectSlug || "affect").toUpperCase()))
                                     }
                                     MouseArea {
                                         anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: if (backend.healthy && !backend.probing) backend.runProbe(win.selectedAffectSlug, promptInput.text)
+                                        cursorShape: parent.canProbe ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                        onClicked: if (parent.canProbe) backend.runProbe(win.selectedAffectSlug, promptInput.text)
                                     }
                                 }
                             }
@@ -1113,6 +1308,87 @@ ApplicationWindow {
                         }
                     }
                 }
+
+                // Tab 3: Modular Mechinterp Lens Widget Workbench
+                LensLabTab {
+                    visible: win.activeTab === 3
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    tapScopeRef: tapScope
+                    accentColor: theme.accent
+                    panelBg: win.panelBg
+                    cellBg: win.cellBg
+                    borderCol: win.borderCol
+                    textPrimary: win.textPrimary
+                    textMuted: win.textMuted
+                    cornerRadius: win.r
+                }
+
+                // Tab 4: Optical Dose ("DeepDream Visual Drug") Synthesizer & Live A/B Workbench
+                OpticalDoseTab {
+                    id: opticalDoseTab
+                    visible: win.activeTab === 4
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    accentColor: theme.accent
+                    accentFg: theme.accentForeground
+                    panelBg: win.panelBg
+                    cellBg: win.cellBg
+                    borderCol: win.borderCol
+                    textPrimary: win.textPrimary
+                    textMuted: win.textMuted
+                    cornerRadius: win.r
+                }
+
+                // Tab 5: Full 200K-Token Embedded Vocabulary Space Viewer (Lens `space.js` port)
+                SpaceTab {
+                    id: spaceTab
+                    visible: win.activeTab === 5
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    tapScopeRef: tapScope
+                    spacePath: backend.repoDir + "/lenses/space/inkling2-space.bin"
+                    accentColor: theme.accent
+                    accentFg: theme.accentForeground
+                    panelBg: win.panelBg
+                    cellBg: win.cellBg
+                    borderCol: win.borderCol
+                    textPrimary: win.textPrimary
+                    textMuted: win.textMuted
+                    cornerRadius: win.r
+                }
+
+                // Tab 6: Live Zero-Restart Lexotomy (Vocab Surgery on W_U & W_E + CoT Compute Dial)
+                LexotomyTab {
+                    id: lexotomyTab
+                    visible: win.activeTab === 6
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    accentColor: theme.accent
+                    accentFg: theme.accentForeground
+                    panelBg: win.panelBg
+                    cellBg: win.cellBg
+                    borderCol: win.borderCol
+                    textPrimary: win.textPrimary
+                    textMuted: win.textMuted
+                    cornerRadius: win.r
+                }
+
+                // Tab 7: Native C++/CUDA L5 Modality Bus (Whisper -> Closed-Form Ridge -> Layer 5)
+                ModalityBusTab {
+                    id: modalityBusTab
+                    visible: win.activeTab === 7
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    accentColor: theme.accent
+                    accentFg: theme.accentForeground
+                    panelBg: win.panelBg
+                    cellBg: win.cellBg
+                    borderCol: win.borderCol
+                    textPrimary: win.textPrimary
+                    textMuted: win.textMuted
+                    cornerRadius: win.r
+                }
             }
         }
     }
@@ -1125,7 +1401,7 @@ ApplicationWindow {
         MouseArea { anchors.fill: parent; onClicked: win.helpOpen = false }
         Rectangle {
             anchors.centerIn: parent
-            width: 360; height: 260; radius: r
+            width: 410; height: 298; radius: r
             color: "#11161f"; border.width: 1; border.color: theme.accent
             ColumnLayout {
                 anchors.fill: parent; anchors.margins: 16; spacing: 8
@@ -1133,8 +1409,11 @@ ApplicationWindow {
                 Repeater {
                     model: [
                         ["Space", "Launch / Stop ingine-serve"],
+                        ["L", "Load / Unload model weights (VRAM)"],
                         ["R", "Restart engine with current config"],
-                        ["1 / 2 / 3", "Telemetry Scope / Affect / Logs"],
+                        ["1–8", "Scope / Affect / Logs / Lens / Optical / Space / Lexotomy / L5 Bus"],
+                        ["G", "Toggle Principal Alignment Guard (+1.0)"],
+                        ["T", "Cycle CoT Dial (1.0× Stock → 3.2× Turbo → 0.6× Deep)"],
                         ["0", "Reset all Affect sliders to 0.00"],
                         ["C", "Copy CLI command to clipboard"],
                         ["?", "Toggle this overlay"],

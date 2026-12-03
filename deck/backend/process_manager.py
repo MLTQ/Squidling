@@ -32,6 +32,8 @@ DEFAULT_SERVE_CONFIG: dict[str, Any] = {
     "max_ctx": 131072,
     "spec": True,
     "no_vision": False,
+    "start_unloaded": False,
+    "auto_load": False,
     "tap_socket": "/tmp/squidling-taps.sock",
     "cuda_visible_devices": "1",
     "extra_args": "",
@@ -302,6 +304,10 @@ class ProcessManager:
             cmd.append("--spec")
         if cfg.get("no_vision", False):
             cmd.append("--no-vision")
+        if cfg.get("start_unloaded", False):
+            cmd.append("--start-unloaded")
+        if cfg.get("auto_load", False):
+            cmd.append("--auto-load")
         tap_sock = str(cfg.get("tap_socket", "/tmp/squidling-taps.sock")).strip()
         if tap_sock:
             cmd += ["--tap-socket", tap_sock]
@@ -330,17 +336,26 @@ class ProcessManager:
             async with httpx.AsyncClient(timeout=1.2) as client:
                 r = await client.get(f"{url}/health")
                 ok = r.status_code == 200
+                loaded = False
+                state = "offline"
                 models: list[str] = []
                 if ok:
+                    try:
+                        hj = r.json()
+                        loaded = bool(hj.get("loaded", True))
+                        state = str(hj.get("state", "loaded" if loaded else "unloaded"))
+                    except Exception:
+                        loaded = True
+                        state = "loaded"
                     try:
                         mr = await client.get(f"{url}/v1/models")
                         if mr.status_code == 200:
                             models = [m.get("id", "") for m in mr.json().get("data", [])]
                     except Exception:
                         pass
-                return {"healthy": ok, "url": url, "models": models}
+                return {"healthy": ok, "loaded": loaded, "state": state, "url": url, "models": models}
         except Exception:
-            return {"healthy": False, "url": url, "models": []}
+            return {"healthy": False, "loaded": False, "state": "offline", "url": url, "models": []}
 
     async def start_serve(self, cfg: dict[str, Any]) -> dict[str, Any]:
         if self.rsi.running:

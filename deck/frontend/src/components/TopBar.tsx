@@ -1,8 +1,8 @@
 import React from 'react';
-import { Activity, Cpu, Dna, MessageSquare, Radio, Sliders, Sparkles } from 'lucide-react';
+import { Activity, Cpu, Dna, Eye, MessageSquare, Radio, Sliders, Sparkles } from 'lucide-react';
 import type { DeckStatus } from '../types';
 
-export type DeckTab = 'chat' | 'affect' | 'engine' | 'scope' | 'rsi';
+export type DeckTab = 'chat' | 'affect' | 'engine' | 'scope' | 'lens' | 'rsi';
 
 interface TopBarProps {
   tab: DeckTab;
@@ -13,17 +13,21 @@ interface TopBarProps {
 
 export const TopBar: React.FC<TopBarProps> = ({ tab, onTabChange, status, wsConnected }) => {
   const healthy = status?.serve.healthy ?? false;
+  const loaded = status?.serve.loaded ?? healthy;
+  const serveState = status?.serve.state ?? (healthy ? (loaded ? 'loaded' : 'unloaded') : 'offline');
   const managed = status?.serve.managed_running ?? false;
   const rsiRunning = status?.rsi.running ?? false;
   const lp = status?.serve.config.loop_passes ?? 3;
   const hasOverlay = Boolean(status?.serve.config.es_weights);
   const tokS = status?.tap.tok_s ?? 0;
+  const transitioning = serveState === 'loading' || serveState === 'unloading';
 
   const navItems: { id: DeckTab; label: string; icon: React.ReactNode }[] = [
     { id: 'chat', label: 'Chat Lab', icon: <MessageSquare className="w-3.5 h-3.5" /> },
     { id: 'affect', label: 'Affect Lab', icon: <Sparkles className="w-3.5 h-3.5" /> },
     { id: 'engine', label: 'Engine Deck', icon: <Sliders className="w-3.5 h-3.5" /> },
     { id: 'scope', label: 'Neural Scope', icon: <Activity className="w-3.5 h-3.5" /> },
+    { id: 'lens', label: 'Lens Lab', icon: <Eye className="w-3.5 h-3.5" /> },
     { id: 'rsi', label: 'RSI Studio', icon: <Dna className="w-3.5 h-3.5" /> },
   ];
 
@@ -84,9 +88,11 @@ export const TopBar: React.FC<TopBarProps> = ({ tab, onTabChange, status, wsConn
           <button
             onClick={() => onTabChange('engine')}
             className={`px-2.5 py-1 rounded-full border flex items-center gap-1.5 cursor-pointer transition ${
-              healthy
+              healthy && loaded && !transitioning
                 ? 'border-emerald-400/40 bg-emerald-500/12 text-emerald-300'
-                : managed
+                : healthy && !loaded && !transitioning
+                ? 'border-sky-400/40 bg-sky-500/12 text-sky-300'
+                : managed || transitioning
                 ? 'border-amber-400/40 bg-amber-500/12 text-amber-300'
                 : rsiRunning
                 ? 'border-purple-400/40 bg-purple-500/15 text-purple-300'
@@ -95,15 +101,23 @@ export const TopBar: React.FC<TopBarProps> = ({ tab, onTabChange, status, wsConn
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${
-                healthy
+                healthy && loaded && !transitioning
                   ? 'bg-emerald-400 shadow-[0_0_8px_#10b981]'
-                  : managed || rsiRunning
+                  : healthy && !loaded && !transitioning
+                  ? 'bg-sky-400 shadow-[0_0_8px_#38bdf8]'
+                  : managed || transitioning || rsiRunning
                   ? 'bg-amber-400 animate-pulse'
                   : 'bg-slate-500'
               }`}
             />
-            {healthy
+            {healthy && loaded && !transitioning
               ? `ENGINE LIVE · ${lp}P${hasOverlay ? ' · EVOLVED' : ''}`
+              : serveState === 'loading'
+              ? 'LOADING MODEL...'
+              : serveState === 'unloading'
+              ? 'UNLOADING...'
+              : healthy && !loaded
+              ? 'ENGINE UNLOADED · 0 B'
               : managed
               ? 'BOOTING...'
               : rsiRunning

@@ -13,6 +13,7 @@ import argparse
 import base64
 import json
 import math
+import os
 import time
 import urllib.request
 from pathlib import Path
@@ -346,7 +347,29 @@ def load_b0_token_targets(model_dir: Path, token_ids: list[int], n_visual: int, 
 def save_rgb_png(rgb_01: torch.Tensor, path: Path) -> None:
     arr = (rgb_01.detach().clamp(0.0, 1.0).cpu().numpy() * 255.0 + 0.5).astype(np.uint8)
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(arr, mode="RGB").save(path, format="PNG")
+    tmp = path.with_name(path.stem + ".tmp.png")
+    Image.fromarray(arr, mode="RGB").save(tmp, format="PNG")
+    os.replace(tmp, path)
+
+
+def pick_best_device(requested: str) -> torch.device:
+    if requested != "auto":
+        if requested.startswith("cuda") and not torch.cuda.is_available():
+            return torch.device("cpu")
+        return torch.device(requested)
+    if not torch.cuda.is_available():
+        return torch.device("cpu")
+    best_idx = 0
+    best_free = -1
+    for idx in range(torch.cuda.device_count()):
+        try:
+            free_b, _ = torch.cuda.mem_get_info(idx)
+            if free_b > best_free:
+                best_free = free_b
+                best_idx = idx
+        except Exception:
+            pass
+    return torch.device(f"cuda:{best_idx}")
 
 
 def verify_live(server_url: str, dose_png: Path, placebo_png: Path, prompts: list[str]) -> None:
@@ -391,7 +414,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Squidling DeepDream Optical Circuit Synthesizer")
     ap.add_argument("--model-dir", default=str(DEFAULT_MODEL))
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT))
-    ap.add_argument("--preset", default="melodramatic", help=f"Preset name ({', '.join(PRESETS)}) or custom label")
+    ap.add_argument("--preset", default="melodramatic", help=f"Preset name ({', '.join(PRESETS)}) or custom slug")
+    ap.add_argument("--label", default="", help="Optional display label stored in sidecar JSON")
     ap.add_argument("--prompt", default="", help="Custom target semantic text to invert into swirling blobs")
     ap.add_argument("--mode", choices=["manifold", "embed"], default="manifold",
                     help="'manifold' inverts inkling2_vision's reachable semantic manifold (recommended); 'embed' targets raw B0 text embeddings")
@@ -402,8 +426,9 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=0.10)
     ap.add_argument("--tv-weight", type=float, default=0.002, help="Total variation smoothness weight")
     ap.add_argument("--jitter", type=int, default=0, help="Random pixel roll jitter")
-    ap.add_argument("--device", default="cuda:1", help="Torch device (default cuda:1 = RTX 2070 SUPER)")
+    ap.add_argument("--device", default="auto", help="Torch device ('auto' picks GPU with most free VRAM, or e.g. cuda:1)")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--preview-every", type=int, default=0, help="Atomically write live preview PNG every N steps (0=off)")
     ap.add_argument("--verify-url", default="", help="Optional ingine-serve URL (with vision enabled) for live A/B test")
     args = ap.parse_args()
 
@@ -411,10 +436,11 @@ def main() -> None:
     model_dir = Path(args.model_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    device = pick_best_device(args.device)
+    dev_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
 
     t0 = time.perf_counter()
-    print(f"[optical] loading inkling2_vision (0.64 GB) onto {device} ({torch.cuda.get_device_name(device)})...", flush=True)
+    print(f"[optical] loading inkling2_vision (0.64 GB) onto {device} ({dev_name})...", flush=True)
     vis = Inkling2Vision(model_dir, device=device, dtype=torch.bfloat16)
     vis.eval()
     for p in vis.parameters():
@@ -423,6 +449,7 @@ def main() -> None:
 
     target_text = args.prompt.strip() or PRESETS.get(args.preset.lower(), args.preset)
     slug = "".join(c if c.isalnum() else "_" for c in args.preset.lower()).strip("_") or "custom"
+    label = args.label.strip() or args.preset.strip() or slug
     n_visual = (args.size // 40) ** 2
 
     if args.mode == "manifold":
@@ -463,6 +490,7 @@ def main() -> None:
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.steps, eta_min=args.lr * 0.08)
 
     target_scaled = target_b0 if args.mode == "manifold" else (target_norm * vis_nat_norm)
+    dose_png = out_dir / f"{slug}_dose.png"
 
     t_opt = time.perf_counter()
     for step in range(1, args.steps + 1):
@@ -495,14 +523,23 @@ def main() -> None:
         opt.step()
         sched.step()
 
-        if step == 1 or step % 40 == 0 or step == args.steps:
+        is_preview = args.preview_every > 0 and (step == 1 or step % args.preview_every == 0)
+        if is_preview:
+            with torch.no_grad():
+                save_rgb_png(rgb, dose_png)
+
+        if step == 1 or step % 20 == 0 or step == args.steps or is_preview:
+            cos_val = cos_sim.item()
+            mse_val = mse_loss.item()
+            tv_val = tv.item()
+            norm_val = v_out.norm(dim=-1).mean().item()
+            prev_tag = f" preview={dose_png}" if is_preview else ""
             print(
-                f"  step {step:3d}/{args.steps} | cos={cos_sim.item():+.4f} | mse={mse_loss.item():.4f} | "
-                f"tv={tv.item():.4f} | ||V||={v_out.norm(dim=-1).mean().item():.3f}",
+                f"[optical:prog] step={step}/{args.steps} cos={cos_val:+.4f} mse={mse_val:.4f} "
+                f"tv={tv_val:.4f} norm={norm_val:.3f}{prev_tag}",
                 flush=True,
             )
 
-    dose_png = out_dir / f"{slug}_dose.png"
     with torch.no_grad():
         final_rgb = canvas()
         save_rgb_png(final_rgb, dose_png)
@@ -513,9 +550,38 @@ def main() -> None:
         png_l2 = float(v_png.norm(dim=-1).mean().item())
 
     dt = time.perf_counter() - t_opt
+    meta = {
+        "slug": slug,
+        "label": label,
+        "prompt": target_text,
+        "mode": args.mode,
+        "size": args.size,
+        "n_visual": n_visual,
+        "max_freq": args.max_freq,
+        "decay": args.decay,
+        "steps": args.steps,
+        "lr": args.lr,
+        "tv_weight": args.tv_weight,
+        "jitter": args.jitter,
+        "seed": args.seed,
+        "dose_png": dose_png.name,
+        "placebo_png": placebo_png.name,
+        "post_png_cos": round(png_cos, 5),
+        "placebo_cos": round(placebo_cos, 5),
+        "norm_v": round(png_l2, 4),
+        "target_norm": round(vis_nat_norm, 4),
+        "elapsed_sec": round(dt, 2),
+        "device_name": dev_name,
+        "created_at": int(time.time()),
+    }
+    meta_path = out_dir / f"{slug}_dose.json"
+    tmp_meta = out_dir / f"{slug}_dose.tmp.json"
+    tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_meta, meta_path)
+
     print(
-        f"[optical] DONE in {dt:.1f}s -> {dose_png}\n"
-        f"  post-PNG fidelity: cos={png_cos:+.4f} (vs placebo {placebo_cos:+.4f}) | ||V||={png_l2:.3f} (target_nat={vis_nat_norm:.3f})",
+        f"[optical:done] slug={slug} cos={png_cos:+.4f} placebo_cos={placebo_cos:+.4f} elapsed={dt:.1f}s "
+        f"norm={png_l2:.3f}/{vis_nat_norm:.3f} dose={dose_png}",
         flush=True,
     )
 

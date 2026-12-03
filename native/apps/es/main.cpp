@@ -68,7 +68,7 @@ void write_json_line(const nlohmann::json& j) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir = default_model_dir(), ablation, es_weights, es_targets = "routers,gates",
+  std::string model_dir = default_model_dir(), ablation, es_weights, experts_quant, es_targets = "routers,gates",
               es_mode_str = "eggroll";
   int max_ctx = 8192, prefill_chunk = 1024, draft_ctx = 4096, experts_fp4 = 0, es_rank = 8, loop_passes = 3;
   bool dense_fp8 = true, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, embed_cpu = false,
@@ -98,6 +98,7 @@ int main(int argc, char** argv) {
   ap.flag("--kv-sidecar", "secondary GPU KV sidecar", &kv_sidecar);
   ap.flag("--embed-cpu", "keep embed.weight in pinned CPU RAM", &embed_cpu);
   ap.option("--experts-fp4", "", "requantize N of L20..23 MXFP8 experts to NVFP4 (0..4)", &experts_fp4);
+  ap.option("--experts-quant", "", "compressed MoE experts pack (.safetensors with VQ2/OQ3/NVFP4)", &experts_quant);
   ap.flag("--spec", "DSpark speculative decoding", &spec);
   ap.flag("--spec-tree", "Adaptive best-first Markov tree speculation", &spec_tree);
   ap.option("--spec-threshold", "", "speculative verify threshold", &spec_threshold);
@@ -128,6 +129,7 @@ int main(int argc, char** argv) {
     opt.kv_sidecar = kv_sidecar;
     opt.embed_cpu = embed_cpu;
     opt.experts_fp4 = experts_fp4;
+    opt.experts_quant = experts_quant;
     opt.spec = spec;
     opt.spec_tree = spec_tree;
     opt.spec_threshold = float(spec_threshold);
@@ -209,8 +211,15 @@ int main(int argc, char** argv) {
           double total_decode_s = 0.0, total_prefill_s = 0.0;
 
           for (std::size_t i = 0; i < prompts.size(); ++i) {
-            const std::string prompt_str = prompts[i].get<std::string>();
-            const auto rendered = render_chat(fmt, prompt_str, system_prompt, effort, enable_thinking);
+            std::string prompt_str;
+            std::string item_sys = system_prompt;
+            if (prompts[i].is_object()) {
+              prompt_str = prompts[i].at("prompt").get<std::string>();
+              item_sys = prompts[i].value("system", system_prompt);
+            } else {
+              prompt_str = prompts[i].get<std::string>();
+            }
+            const auto rendered = render_chat(fmt, prompt_str, item_sys, effort, enable_thinking);
             ingine::model::Sampling samp;
             samp.temperature = temperature;
             samp.top_p = top_p;
@@ -494,8 +503,9 @@ int main(int argc, char** argv) {
           std::vector<ingine::model::EsSession::VisitCaptureItem> items;
           for (const auto& it : req.at("items")) {
             const std::string pr = it.at("prompt").get<std::string>();
+            const std::string item_sys = it.value("system", sys);
             const std::string c = it.value("content", std::string());
-            auto ids = render_chat(fmt, pr, sys, eff, think).ids;
+            auto ids = render_chat(fmt, pr, item_sys, eff, think).ids;
             const int p_len = int(ids.size());
             if (!c.empty()) {
               const auto cids = tok.encode(c, /*special=*/false);
@@ -503,8 +513,8 @@ int main(int argc, char** argv) {
             }
             ingine::model::EsSession::VisitCaptureItem ci;
             ci.ids = std::move(ids);
-            // Pool across all assistant response tokens (or last token if no content)
-            ci.start_pos = c.empty() ? std::max(0, p_len - 1) : std::max(0, p_len - 1);
+            // Pool across all assistant response tokens (or last prompt token if no content)
+            ci.start_pos = std::max(0, p_len - 1);
             items.push_back(std::move(ci));
           }
           const auto cap = session->capture_visit_means(items);

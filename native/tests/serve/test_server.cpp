@@ -1,6 +1,7 @@
 // OpenAI-compatible server end to end against FakeGenerator (CPU only, real tokenizer/template): port of
 // engine/tests/test_server.py.
 #include "engine/fake_generator.h"
+#include "model/repeat_guard.h"
 #include "serve/chat_server.h"
 #include "text/chat.h"
 
@@ -820,6 +821,171 @@ void test_images() {
   CHECK(chat(text_only->port(), Json::object()).status == 200);
 }
 
+void test_load_and_unload() {
+  auto make_srv = [](bool start_unloaded, bool auto_load, double delay = 0.0, std::string text = THINK_TEXT) {
+    auto s = std::make_unique<Served>();
+    auto responder = [text](std::span<const int32_t>) { return FakeGenerator::Output(text); };
+    s->gen = std::make_unique<FakeGenerator>(g_fmt->tokenizer(), "inkling-test", 1 << 20, responder, delay,
+                                             start_unloaded);
+    ingine::serve::ServerOptions options;
+    options.auto_load = auto_load;
+    s->srv = std::make_unique<ChatServer>(*s->gen, *g_fmt, options);
+    if (!s->srv->bind("127.0.0.1", 0)) throw std::runtime_error("bind failed");
+    s->srv->start();
+    return s;
+  };
+
+  // 1) Start unloaded: /health and /v1/models report unloaded; chat rejected with 503; unload is idempotent.
+  {
+    auto s = make_srv(/*start_unloaded=*/true, /*auto_load=*/false);
+    Json h = health(s->port());
+    CHECK(h["status"] == "ok" && h["loaded"] == false && h["state"] == "unloaded");
+    CHECK(Json::parse(request(s->port(), "GET", "/v1/models").body)["data"][0]["loaded"] == false);
+
+    Chat rejected = chat(s->port(), Json::object());
+    CHECK(rejected.status == 503 &&
+          rejected.body["error"]["message"].get<std::string>().find("unloaded") != std::string::npos);
+
+    Response u0 = request(s->port(), "POST", "/v1/unload");
+    CHECK(u0.status == 200);
+    Json u0j = Json::parse(u0.body);
+    CHECK(u0j["ok"] == true && u0j["loaded"] == false && u0j["already_unloaded"] == true);
+    CHECK(s->gen->unload_count() == 0);
+
+    // 2) Explicit POST /v1/load (and idempotency)
+    Response l1 = request(s->port(), "POST", "/v1/load");
+    CHECK(l1.status == 200);
+    Json l1j = Json::parse(l1.body);
+    CHECK(l1j["ok"] == true && l1j["loaded"] == true && l1j["already_loaded"] == false);
+    CHECK(s->gen->load_count() == 1);
+    CHECK(health(s->port())["loaded"] == true && health(s->port())["state"] == "loaded");
+    CHECK(Json::parse(request(s->port(), "GET", "/v1/models").body)["data"][0]["loaded"] == true);
+
+    Response l2 = request(s->port(), "POST", "/v1/load");
+    CHECK(l2.status == 200 && Json::parse(l2.body)["already_loaded"] == true && s->gen->load_count() == 1);
+
+    Chat ok = chat(s->port(), Json::object());
+    CHECK(ok.status == 200 && ok.body["choices"][0]["message"]["content"] == "Hello, wörld 𝔘! STOP here");
+
+    // 3) Explicit POST /v1/unload
+    Response u1 = request(s->port(), "POST", "/v1/unload");
+    CHECK(u1.status == 200);
+    Json u1j = Json::parse(u1.body);
+    CHECK(u1j["ok"] == true && u1j["loaded"] == false && u1j["already_unloaded"] == false);
+    CHECK(s->gen->unload_count() == 1 && !s->gen->is_loaded());
+    CHECK(chat(s->port(), Json::object()).status == 503);
+
+    // 4) Single-shot non-streaming chat with load=true, unload=true: guaranteed unloaded when response returns!
+    Chat oneshot = chat(s->port(), {{"load", true}, {"unload", true}});
+    CHECK(oneshot.status == 200 && oneshot.body["choices"][0]["message"]["content"] == "Hello, wörld 𝔘! STOP here");
+    CHECK(!s->gen->is_loaded());
+    CHECK(s->gen->load_count() == 2 && s->gen->unload_count() == 2);
+    CHECK(health(s->port())["loaded"] == false);
+
+    // 5) Single-shot streaming chat with load=true, unload=true: guaranteed unloaded by [DONE]!
+    Chat streamed = chat(s->port(), {{"stream", true}, {"load", true}, {"unload", true}});
+    CHECK(streamed.status == 200 && streamed.body.back() == "[DONE]");
+    CHECK(!s->gen->is_loaded());
+    CHECK(s->gen->load_count() == 3 && s->gen->unload_count() == 3);
+
+    // 6) Validation errors for non-boolean args
+    CHECK(chat(s->port(), {{"load", "yes"}}).status == 400);
+    CHECK(chat(s->port(), {{"unload", 1}}).status == 400);
+    CHECK(request(s->port(), "POST", "/v1/unload", R"({"force":"yes"})").status == 400);
+
+    // 7) Load failure (e.g., OOM) returns 503 and leaves server cleanly unloaded for retry
+    s->gen->set_load_hook([] { throw std::runtime_error("cudaMalloc failed: out of memory"); });
+    Response lf = request(s->port(), "POST", "/v1/load");
+    CHECK(lf.status == 503 && !s->gen->is_loaded() && health(s->port())["state"] == "unloaded");
+    s->gen->set_load_hook({});
+    Response lretry = request(s->port(), "POST", "/v1/load");
+    CHECK(lretry.status == 200 && s->gen->is_loaded() && health(s->port())["state"] == "loaded");
+  }
+
+  // 8) Server --auto-load flag (and explicit load=false opt-out)
+  {
+    auto s = make_srv(/*start_unloaded=*/true, /*auto_load=*/true);
+    CHECK(chat(s->port(), {{"load", false}}).status == 503);
+    CHECK(!s->gen->is_loaded());
+    Chat auto_ok = chat(s->port(), Json::object());
+    CHECK(auto_ok.status == 200 && s->gen->is_loaded() && s->gen->load_count() == 1);
+  }
+
+  // 9) Force unload cancels an in-flight generation immediately and evicts
+  {
+    auto s = make_srv(/*start_unloaded=*/false, /*auto_load=*/false, /*delay=*/0.02, long_text());
+    std::thread inflight([&] { (void)chat(s->port(), Json::object()); });
+    wait_for([&] { return health(s->port())["running"] == true; });
+    Response fu = request(s->port(), "POST", "/v1/unload", R"({"force":true})");
+    CHECK(fu.status == 200 && Json::parse(fu.body)["loaded"] == false);
+    CHECK(!s->gen->is_loaded());
+    inflight.join();
+  }
+}
+
+void test_penalties_and_repeat_guard() {
+  // 1) API parsing & validation of penalty / DRY / repeat_guard fields
+  auto s = serve();
+  Chat ok = chat(s->port(), {{"repetition_penalty", 1.15},
+                             {"frequency_penalty", 0.3},
+                             {"presence_penalty", 0.2},
+                             {"penalty_window", 256},
+                             {"dry_multiplier", 0.8},
+                             {"dry_base", 1.75},
+                             {"dry_allowed_length", 3},
+                             {"dry_penalty_last_n", 512},
+                             {"repeat_guard", false}});
+  CHECK(ok.status == 200);
+  const auto calls = s->gen->calls();
+  CHECK(calls.size() == 1);
+  const auto& sp = calls[0].sampling;
+  CHECK(std::abs(sp.repetition_penalty - 1.15f) < 1e-5f);
+  CHECK(std::abs(sp.frequency_penalty - 0.3f) < 1e-5f);
+  CHECK(std::abs(sp.presence_penalty - 0.2f) < 1e-5f);
+  CHECK(sp.penalty_window == 256);
+  CHECK(std::abs(sp.dry_multiplier - 0.8f) < 1e-5f);
+  CHECK(std::abs(sp.dry_base - 1.75f) < 1e-5f);
+  CHECK(sp.dry_allowed_length == 3 && sp.dry_penalty_last_n == 512 && !sp.repeat_guard);
+
+  CHECK(chat(s->port(), {{"repetition_penalty", 0.0}}).status == 400);
+  CHECK(chat(s->port(), {{"repetition_penalty", 2.5}}).status == 400);
+  CHECK(chat(s->port(), {{"frequency_penalty", 3.0}}).status == 400);
+  CHECK(chat(s->port(), {{"presence_penalty", -2.5}}).status == 400);
+  CHECK(chat(s->port(), {{"dry_multiplier", -0.1}}).status == 400);
+  CHECK(chat(s->port(), {{"repeat_guard", "yes"}}).status == 400);
+
+  // 2) Unit test repeat_guard cycle detector & DRY escape biases on the real Elara/Scarlette loop pattern
+  const auto unit = g_fmt->tokenizer().encode(
+      "\"Elara\", \"Scarlette\", \"Riker\", \"Elara\", \"Zev\", \"Eva\", \"Valentina\", \"Drena\", ", false);
+  CHECK(unit.size() >= 16);
+  std::vector<std::int32_t> seq = unit;
+  // 1 copy -> no cycle
+  CHECK(!ingine::model::should_engage_escape(ingine::model::detect_trailing_cycle(seq)));
+  // 2 copies -> escape triggers immediately & bans continuation token unit[0] with >= 1000 penalty!
+  seq.insert(seq.end(), unit.begin(), unit.end());
+  const auto c2 = ingine::model::detect_trailing_cycle(seq);
+  CHECK(c2.period == int(unit.size()) && c2.repeats == 2);
+  CHECK(ingine::model::should_engage_escape(c2));
+  CHECK(!ingine::model::should_hard_stop(c2));
+  const auto biases = ingine::model::compute_dry_biases(seq, ingine::model::Sampling{}, /*escape_mode=*/true);
+  bool banned_cont = false;
+  for (std::size_t i = 0; i < biases.ids.size(); ++i) {
+    if (biases.ids[i] == unit[0] && biases.vals[i] <= -1000.0f) banned_cont = true;
+  }
+  CHECK(banned_cont);
+  // 4 copies -> hard-stop failsafe triggers
+  seq.insert(seq.end(), unit.begin(), unit.end());
+  seq.insert(seq.end(), unit.begin(), unit.end());
+  CHECK(ingine::model::should_hard_stop(ingine::model::detect_trailing_cycle(seq)));
+
+  // 3) Valid non-contiguous JSON array of objects must NOT false-trigger escape
+  const auto valid_json = g_fmt->tokenizer().encode(
+      "[{\"name\":\"Elara\",\"role\":\"scout\"},{\"name\":\"Riker\",\"role\":\"pilot\"},"
+      "{\"name\":\"Zev\",\"role\":\"medic\"},{\"name\":\"Eva\",\"role\":\"engineer\"}]",
+      false);
+  CHECK(!ingine::model::should_engage_escape(ingine::model::detect_trailing_cycle(valid_json)));
+}
+
 int main() {
   const char* env = std::getenv("INGINE_MODEL_DIR");
   const std::filesystem::path model_dir = env && *env ? env : INGINE_MODEL_DIR;
@@ -851,6 +1017,8 @@ int main() {
       {"invalid_json", test_invalid_json},
       {"echo", test_echo},
       {"images", test_images},
+      {"load_and_unload", test_load_and_unload},
+      {"penalties_and_repeat_guard", test_penalties_and_repeat_guard},
   };
   int failed = 0;
   for (const auto& [name, fn] : tests) {

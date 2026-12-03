@@ -47,10 +47,18 @@ class SpecLoop {
   // tokens_in_state and sets stats.generated_tokens, spec_rounds and spec_accepted. Sampled acceptance draws
   // from `rng` (and seeds the drafter's Gumbel noise from it). The caller reserves BLOCK positions of
   // max_ctx for the verify calls (engine.generate: prompt + max_new_tokens + 8 <= max_ctx).
+  struct EscapeState {
+    bool triggered = false;
+    bool hard_stopped = false;
+    std::int32_t anchor = 0;
+    std::vector<std::int32_t> generated;
+  };
+
   void generate(std::int32_t token, int max_new_tokens, const Sampling& sampling, kernels::head::SamplerRng& rng,
                 std::span<const std::int32_t> stop_ids,
                 const std::function<bool(std::span<const std::int32_t>)>& on_tokens, GenerateStats& stats,
-                std::vector<std::int32_t>& tokens_in_state, TapStreamer* tap_streamer = nullptr);
+                std::vector<std::int32_t>& tokens_in_state, TapStreamer* tap_streamer = nullptr,
+                EscapeState* escape = nullptr);
 
  private:
   // The accept graph (width_select -> switch { accept + rollback + publish }) for this sampling setup.

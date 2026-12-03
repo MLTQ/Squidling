@@ -53,12 +53,11 @@ constexpr int RANK = 64;
 // left for everything else.
 constexpr l2::Evict WEIGHT_L2 = l2::Evict::none;
 
-#if !INGINE_HAS_SM90
+// Fallback global scratch + monotonic barriers used on <sm_90 (also visible during host pass).
 __device__ __align__(16) float g_gates_gall[3][8][RANK];
 __device__ __align__(16) float g_gates_ssall[3][16][8];
 __device__ unsigned int g_gates_bar_g[3] = {0, 0, 0};
 __device__ unsigned int g_gates_bar_s[3] = {0, 0, 0};
-#endif
 
 struct GateArgs {
   const float* h;    // [G, M, H], or [M, H] read by every gate (h_shared)

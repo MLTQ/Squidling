@@ -55,7 +55,16 @@
 #include <string>
 
 namespace ingine::kernels::moe {
+
+namespace detail {
+void set_dequant_vq2_codebook(const float* h_cb_256x4);
+void set_dequant_oq3_codebook(const float* h_cb_8);
+}  // namespace detail
+
 namespace {
+
+__constant__ float4 kVQ2_f4[256];
+__constant__ float kOQ3_f[8] = {-1.0f, -0.618f, -0.353f, -0.114f, 0.114f, 0.353f, 0.618f, 1.0f};
 
 constexpr int H = 2304;
 constexpr int I = 1152;
@@ -82,6 +91,32 @@ __device__ __forceinline__ uint4 ld_stream(const void* p, std::uint64_t pol) {
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(p));
+    }
+    return v;
+}
+__device__ __forceinline__ uint2 ld_stream2(const void* p, std::uint64_t pol) {
+    uint2 v;
+    if constexpr (l2::hinted<WEIGHT_L2>) {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;"
+                     : "=r"(v.x), "=r"(v.y)
+                     : "l"(p), "l"(pol));
+    } else {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(v.x), "=r"(v.y)
+                     : "l"(p));
+    }
+    return v;
+}
+__device__ __forceinline__ uint32_t ld_stream1(const void* p, std::uint64_t pol) {
+    uint32_t v;
+    if constexpr (l2::hinted<WEIGHT_L2>) {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u32 %0, [%1], %2;"
+                     : "=r"(v)
+                     : "l"(p), "l"(pol));
+    } else {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];"
+                     : "=r"(v)
                      : "l"(p));
     }
     return v;
@@ -135,12 +170,24 @@ struct Chunk<1> {  // MXFP8: 32 E4M3 codes + 1 E8M0 block scale
     uint4 q0, q1;
     uint8_t s;
 };
+template <>
+struct Chunk<2> {  // VQ2: 8 bytes (4-elem 256-centroid LUT indices) + 2 E4M3 block scales
+    uint2 q;
+    uint16_t s;
+};
+template <>
+struct Chunk<3> {  // OQ3: 12 bytes (lo0[0..15], lo1[16..31], hi[0..31]) + 2 E4M3 block scales
+    uint32_t lo0, lo1, hi;
+    uint16_t s;
+};
 
 template <int FMT>
 struct Layout {
     // bytes per row of codes / scales for a matrix with K columns
-    static constexpr int code_bytes(int K) { return FMT == 0 ? K / 2 : K; }
-    static constexpr int scale_bytes(int K) { return FMT == 0 ? K / 16 : K / 32; }
+    static constexpr int code_bytes(int K) {
+        return FMT == 0 ? K / 2 : (FMT == 1 ? K : (FMT == 2 ? K / 4 : K * 3 / 8));
+    }
+    static constexpr int scale_bytes(int K) { return FMT == 1 ? K / 32 : K / 16; }
 };
 
 template <int FMT>
@@ -149,10 +196,19 @@ __device__ __forceinline__ Chunk<FMT> load_chunk(const uint8_t* codes, const uin
     if constexpr (FMT == 0) {
         ch.q = ld_stream(codes + 16 * c, pol);
         ch.s = ld_scale2(scales + 2 * c, pol);
-    } else {
+    } else if constexpr (FMT == 1) {
         ch.q0 = ld_stream(codes + 32 * c, pol);
         ch.q1 = ld_stream(codes + 32 * c + 16, pol);
         ch.s = ld_scale1(scales + c, pol);
+    } else if constexpr (FMT == 2) {
+        ch.q = ld_stream2(codes + 8 * c, pol);
+        ch.s = ld_scale2(scales + 2 * c, pol);
+    } else {
+        const uint8_t* p = codes + 12 * c;
+        ch.lo0 = ld_stream1(p, pol);
+        ch.lo1 = ld_stream1(p + 4, pol);
+        ch.hi = ld_stream1(p + 8, pol);
+        ch.s = ld_scale2(scales + 2 * c, pol);
     }
     return ch;
 }
@@ -234,6 +290,47 @@ __device__ __forceinline__ void decode(const Chunk<1>& ch, float /*factor*/, uin
     }
 }
 
+__device__ __forceinline__ void decode(const Chunk<2>& ch, float factor, uint32_t (&o)[16],
+                                       const float4* __restrict__ s_vq2) {
+    const uint32_t s2 = f16x2_from_e4m3x2(ch.s);
+    const float2 sc = __half22float2(*reinterpret_cast<const __half2*>(&s2));
+    const float sf0 = sc.x * factor, sf1 = sc.y * factor;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 v = s_vq2[(ch.q.x >> (8 * i)) & 0xffu];
+        o[2 * i] = pack_bf16(v.x * sf0, v.y * sf0);
+        o[2 * i + 1] = pack_bf16(v.z * sf0, v.w * sf0);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 v = s_vq2[(ch.q.y >> (8 * i)) & 0xffu];
+        o[8 + 2 * i] = pack_bf16(v.x * sf1, v.y * sf1);
+        o[8 + 2 * i + 1] = pack_bf16(v.z * sf1, v.w * sf1);
+    }
+}
+
+__device__ __forceinline__ void decode(const Chunk<3>& ch, float factor, uint32_t (&o)[16], float my_oq3) {
+    const uint32_t s2 = f16x2_from_e4m3x2(ch.s);
+    const float2 sc = __half22float2(*reinterpret_cast<const __half2*>(&s2));
+    const float sf0 = sc.x * factor, sf1 = sc.y * factor;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t q0 = ((ch.lo0 >> (4 * i)) & 3u) | (((ch.hi >> (2 * i)) & 1u) << 2);
+        const uint32_t q1 = ((ch.lo0 >> (4 * i + 2)) & 3u) | (((ch.hi >> (2 * i + 1)) & 1u) << 2);
+        const float v0 = __shfl_sync(0xffffffffu, my_oq3, int(q0), 8);
+        const float v1 = __shfl_sync(0xffffffffu, my_oq3, int(q1), 8);
+        o[i] = pack_bf16(v0 * sf0, v1 * sf0);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t q0 = ((ch.lo1 >> (4 * i)) & 3u) | (((ch.hi >> (16 + 2 * i)) & 1u) << 2);
+        const uint32_t q1 = ((ch.lo1 >> (4 * i + 2)) & 3u) | (((ch.hi >> (16 + 2 * i + 1)) & 1u) << 2);
+        const float v0 = __shfl_sync(0xffffffffu, my_oq3, int(q0), 8);
+        const float v1 = __shfl_sync(0xffffffffu, my_oq3, int(q1), 8);
+        o[8 + i] = pack_bf16(v0 * sf1, v1 * sf1);
+    }
+}
+
 // ------------------------------------------------------------------------------------------- mma
 
 __device__ __forceinline__ void mma_bf16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -293,10 +390,19 @@ __device__ __forceinline__ void pdl_trigger() {
 }
 
 template <int FMT>
-__device__ __forceinline__ void mma_frag(const Frag<FMT>& f, float (&d)[4]) {
+__device__ __forceinline__ void mma_frag(const Frag<FMT>& f, float (&d)[4], const float4* __restrict__ s_vq2,
+                                         float my_oq3) {
     uint32_t a[16], b[16];
-    decode(f.r0, f.factor, a);
-    decode(f.r1, f.factor, b);
+    if constexpr (FMT == 2) {
+        decode(f.r0, f.factor, a, s_vq2);
+        decode(f.r1, f.factor, b, s_vq2);
+    } else if constexpr (FMT == 3) {
+        decode(f.r0, f.factor, a, my_oq3);
+        decode(f.r1, f.factor, b, my_oq3);
+    } else {
+        decode(f.r0, f.factor, a);
+        decode(f.r1, f.factor, b);
+    }
 #pragma unroll
     for (int i = 0; i < 8; ++i) mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], f.x[2 * i], f.x[2 * i + 1]);
 }
@@ -322,6 +428,7 @@ moe_up_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx, 
     constexpr int CB = Layout<FMT>::code_bytes(K), SB = Layout<FMT>::scale_bytes(K);
     __shared__ float red[UP_WARPS][32][4];
     __shared__ float tile_out[TILE][MAXM + 1];
+    __shared__ float4 s_vq2[FMT == 2 ? 256 : 1];
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -335,14 +442,20 @@ moe_up_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx, 
     const uint64_t mask = slot_mask(e, lo, hi);
     if (__ffsll(static_cast<long long>(mask)) - 1 != slot) return;  // an earlier slot owns this expert
 
+    if constexpr (FMT == 2) {
+        if (threadIdx.x < 256) s_vq2[threadIdx.x] = kVQ2_f4[threadIdx.x];
+        __syncthreads();
+    }
+    const float my_oq3 = FMT == 3 ? kOQ3_f[lane & 7] : 0.f;
+
     const size_t row = static_cast<size_t>(e) * R + tile * TILE + g;
     const bool on = g < M && ((mask >> (8 * g)) & 0xffu);
     Frag<FMT> f;
-    load_w<FMT, K>(f, w + row * CB, ws + row * SB, 4 * warp + t, FMT == 0 ? wfactor[e] : 1.f,
+    load_w<FMT, K>(f, w + row * CB, ws + row * SB, 4 * warp + t, FMT != 1 ? wfactor[e] : 1.f,
                    l2::policy<WEIGHT_L2>());
     load_x(f, on ? x + static_cast<size_t>(g) * K : nullptr, 4 * warp + t);
     float d[4] = {0.f, 0.f, 0.f, 0.f};
-    mma_frag(f, d);
+    mma_frag(f, d, s_vq2, my_oq3);
 
 #pragma unroll
     for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
@@ -393,11 +506,17 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
     __shared__ uint8_t slot_u[TOPK * MAXM];          // slot -> unique expert index
     __shared__ int nuniq;
     __shared__ float sbuf[MAXM][TILE];
+    __shared__ float4 s_vq2[FMT == 2 ? 256 : 1];
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
     const int tile = blockIdx.x;
     const int nslots = M * TOPK;
+
+    if constexpr (FMT == 2) {
+        if (threadIdx.x < 256) s_vq2[threadIdx.x] = kVQ2_f4[threadIdx.x];
+    }
+    const float my_oq3 = FMT == 3 ? kOQ3_f[lane & 7] : 0.f;
 
     if (warp == 0) {
         // idx is read before pdl_wait on purpose: it was written by the router, which completed before
@@ -429,7 +548,7 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
     auto load = [&](int u, Frag<FMT>& f) {
         const int e = uexp[u];
         const size_t row = static_cast<size_t>(e) * R + tile * TILE + g;
-        load_w<FMT, K>(f, w + row * CB, ws + row * SB, c, FMT == 0 ? wfactor[e] : 1.f, wpol);
+        load_w<FMT, K>(f, w + row * CB, ws + row * SB, c, FMT != 1 ? wfactor[e] : 1.f, wpol);
     };
 
     // The first round's weights do not depend on moe_up: fetch them before waiting for it (PDL).
@@ -443,7 +562,7 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
         const int u = base + p;
         if (u + DOWN_PAR < U) load(u + DOWN_PAR, nxt), load_x(nxt, xrow(u + DOWN_PAR), c);  // next round
         float d[4] = {0.f, 0.f, 0.f, 0.f};
-        if (u < U) mma_frag(cur, d);
+        if (u < U) mma_frag(cur, d, s_vq2, my_oq3);
 #pragma unroll
         for (int v = 0; v < 4; ++v) part[warp][lane][v] = d[v];
         __syncthreads();
@@ -538,16 +657,34 @@ void launch(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cudaStr
 
 }  // namespace
 
+void set_vq2_codebook(const float* h_cb_256x4) {
+    require(h_cb_256x4 != nullptr, "set_vq2_codebook: null pointer");
+    CUDA_CHECK(cudaMemcpyToSymbol(kVQ2_f4, h_cb_256x4, 256 * sizeof(float4)));
+    detail::set_dequant_vq2_codebook(h_cb_256x4);
+}
+
+void set_oq3_codebook(const float* h_cb_8) {
+    require(h_cb_8 != nullptr, "set_oq3_codebook: null pointer");
+    CUDA_CHECK(cudaMemcpyToSymbol(kOQ3_f, h_cb_8, 8 * sizeof(float)));
+    detail::set_dequant_oq3_codebook(h_cb_8);
+}
+
 void moe_up(const __nv_bfloat16* x, int M, const int* idx, const void* w13, const void* w13_scale,
             const float* w13_factor, Format fmt, __nv_bfloat16* out, bool pdl, cudaStream_t stream) {
     require(M >= 1 && M <= MAXM, "M must be in 1..8");
     require(x && idx && w13 && w13_scale && out, "moe_up: null argument");
-    require(fmt == Format::MXFP8 || w13_factor, "NVFP4 experts need a factor tensor");
-    const bool nv = fmt == Format::NVFP4;
+    require(fmt == Format::MXFP8 || w13_factor, "sub-byte experts need a factor tensor");
     const dim3 grid(2 * I / TILE, M * TOPK);
-    launch(nv ? moe_up_kernel<0> : moe_up_kernel<1>, grid, UP_WARPS * 32, pdl, stream, x, idx,
-           static_cast<const uint8_t*>(w13), static_cast<const uint8_t*>(w13_scale), nv ? w13_factor : nullptr, M,
-           out);
+    const auto* w = static_cast<const uint8_t*>(w13);
+    const auto* ws = static_cast<const uint8_t*>(w13_scale);
+    const float* wf = fmt == Format::MXFP8 ? nullptr : w13_factor;
+    switch (fmt) {
+        case Format::NVFP4: launch(moe_up_kernel<0>, grid, UP_WARPS * 32, pdl, stream, x, idx, w, ws, wf, M, out); break;
+        case Format::MXFP8: launch(moe_up_kernel<1>, grid, UP_WARPS * 32, pdl, stream, x, idx, w, ws, wf, M, out); break;
+        case Format::VQ2:   launch(moe_up_kernel<2>, grid, UP_WARPS * 32, pdl, stream, x, idx, w, ws, wf, M, out); break;
+        case Format::OQ3:   launch(moe_up_kernel<3>, grid, UP_WARPS * 32, pdl, stream, x, idx, w, ws, wf, M, out); break;
+        default: require(false, "moe_up: unknown format");
+    }
 }
 
 void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
@@ -555,11 +692,29 @@ void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts,
               float* out, float* conv_hist, bool pdl, cudaStream_t stream, const kernels::TreePlan* tree) {
     require(M >= 1 && M <= MAXM, "M must be in 1..8");
     require(act && idx && wts && w2 && w2_scale && conv_w && conv_state && out, "moe_down: null argument");
-    require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
-    const bool nv = fmt == Format::NVFP4;
-    launch(nv ? moe_down_kernel<0> : moe_down_kernel<1>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act, idx,
-           wts, static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale), nv ? w2_factor : nullptr,
-           M, conv_w, conv_state, out, conv_hist, tree);
+    require(fmt == Format::MXFP8 || w2_factor, "sub-byte experts need a factor tensor");
+    const auto* w = static_cast<const uint8_t*>(w2);
+    const auto* ws = static_cast<const uint8_t*>(w2_scale);
+    const float* wf = fmt == Format::MXFP8 ? nullptr : w2_factor;
+    switch (fmt) {
+        case Format::NVFP4:
+            launch(moe_down_kernel<0>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act, idx, wts, w, ws, wf, M,
+                   conv_w, conv_state, out, conv_hist, tree);
+            break;
+        case Format::MXFP8:
+            launch(moe_down_kernel<1>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act, idx, wts, w, ws, wf, M,
+                   conv_w, conv_state, out, conv_hist, tree);
+            break;
+        case Format::VQ2:
+            launch(moe_down_kernel<2>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act, idx, wts, w, ws, wf, M,
+                   conv_w, conv_state, out, conv_hist, tree);
+            break;
+        case Format::OQ3:
+            launch(moe_down_kernel<3>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act, idx, wts, w, ws, wf, M,
+                   conv_w, conv_state, out, conv_hist, tree);
+            break;
+        default: require(false, "moe_down: unknown format");
+    }
 }
 
 }  // namespace ingine::kernels::moe

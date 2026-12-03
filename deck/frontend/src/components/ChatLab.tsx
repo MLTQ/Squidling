@@ -126,6 +126,7 @@ export const ChatLab: React.FC<ChatLabProps> = ({
   const [maxTokens, setMaxTokens] = useState(1024);
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
+  const [loadingModel, setLoadingModel] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showSphere, setShowSphere] = useState(true);
   const [humanNonce, setHumanNonce] = useState(0);
@@ -268,6 +269,22 @@ export const ChatLab: React.FC<ChatLabProps> = ({
   };
 
   const healthy = status?.serve.healthy ?? false;
+  const loaded = status?.serve.loaded ?? healthy;
+  const serveState = status?.serve.state ?? (healthy ? (loaded ? 'loaded' : 'unloaded') : 'offline');
+
+  const handleLoadModel = async () => {
+    setLoadingModel(true);
+    setError(null);
+    try {
+      const r = await fetch('/api/serve/load', { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || 'Failed to load model');
+    } catch (e: any) {
+      setError(e?.message || String(e));
+    } finally {
+      setLoadingModel(false);
+    }
+  };
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 h-[calc(100vh-88px)] min-h-[600px]">
@@ -360,7 +377,7 @@ export const ChatLab: React.FC<ChatLabProps> = ({
           />
         </div>
 
-        {/* Engine Offline Banner */}
+        {/* Engine Offline / Unloaded Banner */}
         {!healthy && (
           <div className="mx-4 mt-3 px-3.5 py-2.5 rounded-lg border border-amber-400/35 bg-amber-500/10 flex items-center justify-between gap-3 text-xs">
             <span className="text-amber-200">
@@ -371,6 +388,22 @@ export const ChatLab: React.FC<ChatLabProps> = ({
               className="px-2.5 py-1 rounded-md bg-amber-500/20 border border-amber-400/50 text-amber-100 hover:bg-amber-500/30 shrink-0 cursor-pointer"
             >
               Open Engine Deck
+            </button>
+          </div>
+        )}
+        {healthy && !loaded && (
+          <div className="mx-4 mt-3 px-3.5 py-2.5 rounded-lg border border-sky-400/35 bg-sky-500/10 flex items-center justify-between gap-3 text-xs">
+            <span className="text-sky-200">
+              {serveState === 'loading' || loadingModel
+                ? 'Loading model weights onto GPU...'
+                : 'Server is running unloaded (0 B GPU VRAM). Load the model on demand to start generating.'}
+            </span>
+            <button
+              onClick={handleLoadModel}
+              disabled={loadingModel || serveState === 'loading'}
+              className="px-2.5 py-1 rounded-md bg-emerald-500/20 border border-emerald-400/50 text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50 shrink-0 cursor-pointer"
+            >
+              {loadingModel || serveState === 'loading' ? 'Loading...' : 'Load Model'}
             </button>
           </div>
         )}

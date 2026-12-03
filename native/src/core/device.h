@@ -15,6 +15,11 @@ namespace ingine {
 
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
 
+// Monotonic epoch bumped whenever cudaDeviceReset() tears down CUDA contexts (model unload),
+// so kernel-side function attributes and device symbol address caches refresh cleanly on reload.
+std::uint64_t cuda_device_epoch() noexcept;
+void bump_cuda_device_epoch() noexcept;
+
 #define CUDA_CHECK(expr) ::ingine::cuda_check((expr), #expr, __FILE__, __LINE__)
 
 // Non-owning execution facts passed to Ops whose launch policy depends on physical device

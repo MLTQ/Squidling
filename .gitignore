@@ -31,3 +31,4 @@ desktop/pkgbuild/pkg/
 desktop/pkgbuild/src/
 *.pkg.tar.*
 optical_doses/
+/lenses

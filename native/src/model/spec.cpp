@@ -3,8 +3,10 @@
 #include "core/device.h"
 #include "kernels/draft/draft.h"
 #include "model/model_kernels.h"
+#include "model/repeat_guard.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -143,7 +145,7 @@ void SpecLoop::prepare_accept(const Sampling& sampling) {
 void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& sampling, kh::SamplerRng& rng,
                         std::span<const std::int32_t> stop_ids,
                         const std::function<bool(std::span<const std::int32_t>)>& on_tokens, GenerateStats& stats,
-                        std::vector<std::int32_t>& tokens_in_state, TapStreamer* tap_streamer) {
+                        std::vector<std::int32_t>& tokens_in_state, TapStreamer* tap_streamer, EscapeState* escape) {
   const cudaStream_t stream = rt_.stream();
   int P = int(tokens_in_state.size());  // position of the anchor (sampled, not yet processed)
   if (drafter_.length() != P) throw std::logic_error("SpecLoop: drafter context does not match the state");
@@ -190,6 +192,9 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
     stats.generated_tokens = emitted;
     const bool go_on = on_tokens(std::span<const std::int32_t>(out.data(), k));
     drafter_.note_tokens(std::span<const std::int32_t>(out.data(), k));  // for the drafts after the next one
+    if (escape && sampling.repeat_guard && !forced) {
+      escape->generated.insert(escape->generated.end(), out.data(), out.data() + k);
+    }
     if (done || !go_on) {
       // The last emitted token stays unprocessed, as in plain decoding. If the generation ended inside the
       // round's accepted drafts (out[k - 1] with k - 1 < accepted), the state, the drafter and
@@ -208,6 +213,22 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
         tokens_in_state.resize(tokens_in_state.size() - std::size_t(round_acc - keep));
       }
       break;
+    }
+    if (escape && sampling.repeat_guard && !forced) {
+      const CycleMatch cm = detect_trailing_cycle(escape->generated);
+      if (should_hard_stop(cm)) {
+        std::fprintf(stderr, "repeat_guard: hard-stopping degenerate loop (period=%d, repeats=%d)\n", cm.period,
+                     cm.repeats);
+        escape->hard_stopped = true;
+        break;
+      }
+      if (should_engage_escape(cm)) {
+        std::fprintf(stderr, "repeat_guard: cycle detected in spec decode (period=%d, repeats=%d); engaging DRY escape\n",
+                     cm.period, cm.repeats);
+        escape->triggered = true;
+        escape->anchor = anchor;
+        break;
+      }
     }
 
     // verify the confident drafts in the width the device picks, accept, roll back the rejected rows; then

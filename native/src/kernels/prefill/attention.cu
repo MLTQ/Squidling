@@ -22,6 +22,9 @@
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
 
+#include "core/device.h"
+
+#include <atomic>
 #include <cmath>
 #include <stdexcept>
 
@@ -510,9 +513,14 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
 
 template <int KV_FMT, bool EXPLICIT>
 void launch(const AttnParams& p, cudaStream_t stream) {
-  static const cudaError_t attr =
-      cudaFuncSetAttribute(attn_kernel<KV_FMT, EXPLICIT>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem)));
-  if (attr != cudaSuccess) throw std::runtime_error("prefill attention: shared memory attribute failed");
+  static std::atomic<std::uint64_t> configured_epoch{0};
+  const std::uint64_t cur = ingine::cuda_device_epoch();
+  if (configured_epoch.load(std::memory_order_acquire) != cur) {
+    const cudaError_t attr =
+        cudaFuncSetAttribute(attn_kernel<KV_FMT, EXPLICIT>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem)));
+    if (attr != cudaSuccess) throw std::runtime_error("prefill attention: shared memory attribute failed");
+    configured_epoch.store(cur, std::memory_order_release);
+  }
   const dim3 grid((GQA * p.T + BR - 1) / BR, kKvHeads);
   attn_kernel<KV_FMT, EXPLICIT><<<grid, NT, sizeof(Smem), stream>>>(p);
 }

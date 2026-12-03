@@ -16,6 +16,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -755,11 +756,25 @@ T* symbol(const T& sym) {
   return static_cast<T*>(p);
 }
 
+template <class T>
+T* cached_symbol(const T& sym, std::atomic<std::uint64_t>& epoch_cache, std::atomic<T*>& ptr_cache) {
+  const std::uint64_t cur = ingine::cuda_device_epoch();
+  if (epoch_cache.load(std::memory_order_acquire) != cur) {
+    T* p = symbol(sym);
+    ptr_cache.store(p, std::memory_order_release);
+    epoch_cache.store(cur, std::memory_order_release);
+    return p;
+  }
+  return ptr_cache.load(std::memory_order_acquire);
+}
+
 template <Score S>
 void launch_select(const float* in, int rows, int V, std::int64_t stride, float inv_t, unsigned long long seed,
                    unsigned long long counter, int entry, std::int32_t* out, cudaStream_t stream,
                    const std::uint32_t* thr = nullptr) {
-  static SelectPartials* const part = symbol(g_select[0]);
+  static std::atomic<std::uint64_t> epoch_cache{0};
+  static std::atomic<SelectPartials*> ptr_cache{nullptr};
+  SelectPartials* const part = cached_symbol(g_select[0], epoch_cache, ptr_cache);
   select_kernel<S><<<dim3(kParts, rows), kFast, 0, stream>>>(in, V, stride, inv_t, seed, counter, part + entry, out,
                                                               thr);
   CUDA_CHECK(cudaGetLastError());
@@ -767,7 +782,9 @@ void launch_select(const float* in, int rows, int V, std::int64_t stride, float 
 
 void launch_softmax(const float* in, int rows, int V, std::int64_t stride, float inv_t, float* probs,
                     cudaStream_t stream) {
-  static SoftmaxPartials* const part = symbol(g_softmax);
+  static std::atomic<std::uint64_t> epoch_cache{0};
+  static std::atomic<SoftmaxPartials*> ptr_cache{nullptr};
+  SoftmaxPartials* const part = cached_symbol(g_softmax, epoch_cache, ptr_cache);
   softmax_stats_kernel<<<dim3(kParts, rows), kFast, 0, stream>>>(in, V, stride, inv_t, part);
   CUDA_CHECK(cudaGetLastError());
   softmax_write_kernel<<<dim3(kParts, rows), kFast, 0, stream>>>(in, V, stride, inv_t, part, probs);
@@ -781,7 +798,9 @@ bool plain_sampling(const SamplingParams& p, int V) { return !top_k_active(p, V)
 // The top-k / top-p selections of `rows` rows into g_trunc[entry]; returns it (thr per row: the lowest key kept).
 TruncState* launch_truncation(const float* in, int rows, int V, std::int64_t stride, float inv_t,
                               const SamplingParams& p, int entry, cudaStream_t stream) {
-  static TruncState* const states = symbol(g_trunc[0]);
+  static std::atomic<std::uint64_t> epoch_cache{0};
+  static std::atomic<TruncState*> ptr_cache{nullptr};
+  TruncState* const states = cached_symbol(g_trunc[0], epoch_cache, ptr_cache);
   TruncState* st = states + entry;
   const dim3 grid(kParts, rows);
   trunc_init_kernel<<<1, 32, 0, stream>>>(rows, top_k_active(p, V) ? p.top_k : 0, st);
@@ -876,10 +895,72 @@ void sample_from_probs(const float* probs, int rows, int V, std::int64_t stride,
   CUDA_CHECK(cudaGetLastError());
 }
 
+constexpr int kMaxPenaltyHistory = 1024;
+
+__global__ void apply_penalties_kernel(float* __restrict__ logits, int V, const std::int32_t* __restrict__ history,
+                                       int n, float rep_pen, float freq_pen, float pres_pen) {
+  __shared__ std::int32_t s_hist[kMaxPenaltyHistory];
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    s_hist[i] = history[i];
+  }
+  __syncthreads();
+
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const std::int32_t tok = s_hist[i];
+    if (tok < 0 || tok >= V) continue;
+    // Only the first occurrence of `tok` updates logits[tok] -> zero races, exact counts.
+    bool first = true;
+    for (int j = 0; j < i; ++j) {
+      if (s_hist[j] == tok) {
+        first = false;
+        break;
+      }
+    }
+    if (!first) continue;
+    int count = 1;
+    for (int j = i + 1; j < n; ++j) {
+      if (s_hist[j] == tok) ++count;
+    }
+    float l = logits[tok];
+    if (rep_pen != 1.0f && rep_pen > 0.0f) {
+      l = (l > 0.0f) ? (l / rep_pen) : (l * rep_pen);
+    }
+    if (pres_pen != 0.0f) l -= pres_pen;
+    if (freq_pen != 0.0f) l -= freq_pen * static_cast<float>(count);
+    logits[tok] = l;
+  }
+}
+
+__global__ void apply_logit_bias_kernel(float* __restrict__ logits, int V, const std::int32_t* __restrict__ ids,
+                                        const float* __restrict__ vals, int count) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const std::int32_t id = ids[i];
+  if (id >= 0 && id < V) logits[id] += vals[i];
+}
+
 void uniform(int n, SamplerRng& rng, float* out, cudaStream_t stream) {
   require(n >= 0 && (n == 0 || out != nullptr), "bad uniform arguments");
   if (n == 0) return;
   uniform_kernel<<<(n + 255) / 256, 256, 0, stream>>>(n, rng.seed, rng.counter++, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void apply_penalties(float* logits, int V, const std::int32_t* history, int history_len, float repetition_penalty,
+                     float frequency_penalty, float presence_penalty, cudaStream_t stream) {
+  if (!logits || V <= 0 || !history || history_len <= 0) return;
+  if (repetition_penalty == 1.0f && frequency_penalty == 0.0f && presence_penalty == 0.0f) return;
+  const int n = history_len > kMaxPenaltyHistory ? kMaxPenaltyHistory : history_len;
+  const std::int32_t* tail = history + (history_len - n);
+  apply_penalties_kernel<<<1, 256, 0, stream>>>(logits, V, tail, n, repetition_penalty, frequency_penalty,
+                                                presence_penalty);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void apply_logit_bias(float* logits, int V, const std::int32_t* ids, const float* vals, int count,
+                      cudaStream_t stream) {
+  if (!logits || V <= 0 || !ids || !vals || count <= 0) return;
+  apply_logit_bias_kernel<<<(count + 255) / 256, 256, 0, stream>>>(logits, V, ids, vals, count);
   CUDA_CHECK(cudaGetLastError());
 }
 

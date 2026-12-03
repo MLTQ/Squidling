@@ -137,8 +137,8 @@ std::string default_model_dir() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir = default_model_dir(), backend = "fast", ablation, es_weights, effort = "low", forced,
-              forced_trace;
+  std::string model_dir = default_model_dir(), backend = "fast", ablation, es_weights, experts_quant, effort = "low",
+              forced, forced_trace;
   int max_ctx = 32768, prefill_chunk = 3072, draft_ctx = 65536, experts_fp4 = 0, loop_passes = 3, tokens = 512,
       runs = 3, long_prompt = 0, needle_tokens = 0, forced_items = 0, forced_skip = 0, forced_free = -1;
   bool dense_fp8 = false, kv_fp8 = false, kv_tq4 = false, kv_loopdelta = false, kv_sidecar = false, embed_cpu = false,
@@ -163,6 +163,7 @@ int main(int argc, char** argv) {
   ap.flag("--kv-sidecar", "Host full-attention KV caches on a secondary GPU (0 B full KV on primary)", &kv_sidecar);
   ap.flag("--embed-cpu", "Keep embed.weight (0.93 GB BF16) in pinned CPU RAM via zero-copy reads", &embed_cpu);
   ap.option("--experts-fp4", "", "Requantize N of L20..23 MXFP8 MoE layers to NVFP4 on load (0..4)", &experts_fp4);
+  ap.option("--experts-quant", "", "Compressed MoE experts pack (.safetensors with VQ2/OQ3/NVFP4)", &experts_quant);
   ap.option("--prefill-chunk", "", "Tokens per prefill chunk (default 3072; 1024 saves ~0.75 GB)", &prefill_chunk);
   ap.option("--draft-ctx", "", "Max global ring slots for DSpark drafter (default 65536)", &draft_ctx);
   ap.flag("--spec", "DSpark speculative decoding", &spec);
@@ -202,6 +203,7 @@ int main(int argc, char** argv) {
     options.kv_sidecar = kv_sidecar;
     options.embed_cpu = embed_cpu;
     options.experts_fp4 = experts_fp4;
+    options.experts_quant = experts_quant;
     options.spec = spec;
     options.spec_tree = spec_tree;
     options.spec_threshold = float(spec_threshold);

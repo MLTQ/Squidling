@@ -36,14 +36,17 @@ struct ImageOptions {
 };
 
 struct ChatRequest {
-  std::vector<int32_t> prompt_ids;   // full prompt, prefill included; images expanded to their tokens
-  std::vector<int32_t> prefill_ids;  // tail of prompt_ids the model would otherwise have generated
+  std::vector<int32_t> prompt_ids;         // full prompt, prefill included; images & latent patches expanded
+  std::vector<int32_t> prefill_ids;        // tail of prompt_ids the model would otherwise have generated
   std::vector<model::PromptImage> images;  // by position in prompt_ids
+  std::vector<model::PromptPatch> patches; // mid-layer latent bus injections, by position in prompt_ids
   int max_new_tokens = 0;
   model::Sampling sampling;
   std::vector<std::string> stop;
   bool stream = false;
   bool include_usage = false;
+  std::optional<bool> load;  // nullopt = server default (--auto-load); true = load if unloaded; false = reject if unloaded
+  bool unload = false;       // true = evict model from GPU immediately after this completion finishes
 };
 
 // Validates `body` (a JSON object) and renders the prompt. Throws BadRequest or text::ChatError. Sampling fields
@@ -52,10 +55,11 @@ struct ChatRequest {
 // Images are content parts of user and tool messages: {"type": "image_url", "image_url": {"url": URI} | URI},
 // {"type": "input_image", "image_url": URI}, {"type": "image", "image" | "url": URI} or the Anthropic shape
 // {"type": "image", "source": {"type": "base64", "data": BASE64}}; URI is a base64 data: URI (nothing is
-// fetched). The template renders one placeholder token per image; each is replaced by the image's tokens
-// (image::token_id), so prompt_ids, the context check and the usage count the expanded prompt.
+// fetched). Audio (`input_audio` / `audio`) and raw mid-layer `latent_patch` content parts (or top-level
+// `latent_patches` paired with `<|unused_200055|>`) are encoded/expanded into `req.patches`.
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
-                          const model::Sampling& defaults = {}, const ImageOptions& images = {});
+                          const model::Sampling& defaults = {}, const ImageOptions& images = {},
+                          model::Generator* generator = nullptr);
 
 // {"error": {"message", "type", "param", "code"}} with the type server.py maps from the status.
 Json error_body(int status, std::string_view message, const std::optional<std::string>& param = std::nullopt);

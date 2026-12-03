@@ -60,12 +60,63 @@ std::optional<std::pair<std::string, std::string>> match_call(std::string_view s
 }  // namespace
 
 FakeGenerator::FakeGenerator(const text::Tokenizer& tokenizer, std::string model_id, int max_model_len,
-                             Responder responder, double token_delay)
+                             Responder responder, double token_delay, bool start_unloaded)
     : tokenizer_(tokenizer),
       model_id_(std::move(model_id)),
       max_model_len_(max_model_len),
       responder_(std::move(responder)),
-      token_delay_(token_delay) {}
+      token_delay_(token_delay),
+      loaded_(!start_unloaded) {}
+
+void FakeGenerator::load() {
+  if (loaded_.load(std::memory_order_acquire)) return;
+  std::function<void()> hook;
+  {
+    std::lock_guard lock(mutex_);
+    hook = load_hook_;
+  }
+  if (hook) hook();
+  {
+    std::lock_guard lock(mutex_);
+    ++load_count_;
+  }
+  loaded_.store(true, std::memory_order_release);
+}
+
+void FakeGenerator::unload() {
+  if (!loaded_.load(std::memory_order_acquire)) return;
+  std::function<void()> hook;
+  {
+    std::lock_guard lock(mutex_);
+    hook = unload_hook_;
+  }
+  if (hook) hook();
+  {
+    std::lock_guard lock(mutex_);
+    ++unload_count_;
+  }
+  loaded_.store(false, std::memory_order_release);
+}
+
+void FakeGenerator::set_load_hook(std::function<void()> hook) {
+  std::lock_guard lock(mutex_);
+  load_hook_ = std::move(hook);
+}
+
+void FakeGenerator::set_unload_hook(std::function<void()> hook) {
+  std::lock_guard lock(mutex_);
+  unload_hook_ = std::move(hook);
+}
+
+int FakeGenerator::load_count() const {
+  std::lock_guard lock(mutex_);
+  return load_count_;
+}
+
+int FakeGenerator::unload_count() const {
+  std::lock_guard lock(mutex_);
+  return unload_count_;
+}
 
 std::string FakeGenerator::echo(std::span<const int32_t> prompt_ids) const {
   const std::string text = tokenizer_.decode(prompt_ids);
@@ -104,6 +155,7 @@ std::string FakeGenerator::echo(std::span<const int32_t> prompt_ids) const {
 model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, int max_new_tokens,
                                              const model::Sampling& sampling, std::span<const int32_t> stop_ids,
                                              const std::function<bool(std::span<const int32_t>)>& on_tokens) {
+  if (!loaded_.load(std::memory_order_acquire)) throw std::runtime_error("model is unloaded");
   const std::span<const int32_t> prompt = full_prompt.ids;
   int image_tokens = 0;
   for (const model::PromptImage& image : full_prompt.images) image_tokens += image.tokens();
@@ -151,6 +203,18 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
 std::vector<FakeGenerator::Call> FakeGenerator::calls() const {
   std::lock_guard lock(mutex_);
   return calls_;
+}
+
+model::BusCaptureResult FakeGenerator::capture_bus(const model::BusCaptureRequest& req) {
+  model::BusCaptureResult res;
+  res.ok = true;
+  res.layer = req.layer;
+  res.point = req.point;
+  res.hidden = 2304;
+  res.rows = req.positions.empty() ? int(req.prompt_ids.size()) : int(req.positions.size());
+  res.bf16.assign(std::size_t(std::max(0, res.rows)) * 2304, std::uint16_t(0x3f80));  // 1.0f in bf16
+  res.logit_values.assign(req.logit_ids.size(), 0.0f);
+  return res;
 }
 
 }  // namespace ingine::engine

@@ -6,6 +6,7 @@
 
 #include "core/device.h"
 
+#include <atomic>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,8 @@
 
 namespace ingine {
 namespace {
+
+std::atomic<std::uint64_t> g_cuda_device_epoch{1};
 
 std::string cuda_error_message(const char* prefix, cudaError_t err) {
     return std::string(prefix) + ": " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err);
@@ -51,6 +54,14 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
     std::fprintf(stderr, "%s:%d: CUDA_CHECK(%s) failed: %s: %s\n", file, line, expr,
                  cudaGetErrorName(err), cudaGetErrorString(err));
     std::abort();
+}
+
+std::uint64_t cuda_device_epoch() noexcept {
+    return g_cuda_device_epoch.load(std::memory_order_acquire);
+}
+
+void bump_cuda_device_epoch() noexcept {
+    g_cuda_device_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
 DeviceContext::DeviceContext(int device_id) : device(device_id) {

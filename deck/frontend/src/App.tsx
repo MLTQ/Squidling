@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AffectLab } from './components/AffectLab';
 import { ChatLab } from './components/ChatLab';
 import { EngineDeck } from './components/EngineDeck';
+import { LensLab } from './components/LensLab';
 import { RsiStudio } from './components/RsiStudio';
 import { SurprisalSphere } from './components/SurprisalSphere';
 import { TapOscilloscope } from './components/TapOscilloscope';
@@ -34,6 +35,8 @@ const FALLBACK_CONFIG: ServeConfig = {
   max_ctx: 131072,
   spec: true,
   no_vision: false,
+  start_unloaded: false,
+  auto_load: false,
   tap_socket: '/tmp/squidling-taps.sock',
   cuda_visible_devices: '1',
   extra_args: '',
@@ -120,6 +123,8 @@ export const App: React.FC = () => {
                       ...prev.serve,
                       managed_running: msg.serve_running ?? prev.serve.managed_running,
                       healthy: msg.serve_healthy ?? prev.serve.healthy,
+                      loaded: msg.serve_loaded ?? prev.serve.loaded,
+                      state: msg.serve_state ?? prev.serve.state,
                     },
                     rsi: {
                       ...prev.rsi,
@@ -199,6 +204,10 @@ export const App: React.FC = () => {
               packetsTotal={tapPackets}
             />
           </div>
+        </div>
+
+        <div className={tab === 'lens' ? '' : 'hidden'}>
+          <LensLab tap={latestTap} />
         </div>
 
         <div className={tab === 'rsi' ? '' : 'hidden'}>

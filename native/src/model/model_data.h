@@ -190,7 +190,7 @@ struct Dense {
   int cols() const { return w.ne[0]; }
 };
 
-enum class ExpertFormat : int { NVFP4 = 0, MXFP8 = 1 };  // the moe kernels' `fmt`
+enum class ExpertFormat : int { NVFP4 = 0, MXFP8 = 1, VQ2 = 2, OQ3 = 3 };  // the moe kernels' `fmt`
 
 // weights.Experts (checkpoint encoding; see weights.py docstring)
 struct Experts {
@@ -199,6 +199,10 @@ struct Experts {
   //        w2_scale e4m3 [128, 2304, 72], factors fp32 [128] (amax / outer_scale_denominator)
   // MXFP8: w13 e4m3 [128, 2304, 2304], w13_scale u8 (E8M0) [128, 2304, 72], w2 e4m3 [128, 2304, 1152],
   //        w2_scale u8 [128, 2304, 36], factors empty
+  // VQ2:   w13 u8 [128, 2304, 576], w13_scale e4m3 [128, 2304, 144], w2 u8 [128, 2304, 288],
+  //        w2_scale e4m3 [128, 2304, 72], factors fp32 [128]
+  // OQ3:   w13 u8 [128, 2304, 864], w13_scale e4m3 [128, 2304, 144], w2 u8 [128, 2304, 432],
+  //        w2_scale e4m3 [128, 2304, 72], factors fp32 [128]
   Tensor w13, w13_scale, w2, w2_scale;
   Tensor w13_factor, w2_factor;
 };

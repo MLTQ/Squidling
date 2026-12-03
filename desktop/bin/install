@@ -3,5 +3,9 @@ set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 "$ROOT/bin/build"
+# Remove any stale user-local shadow copy so /usr/bin/squidling is always launched
+if [ -e "$HOME/.local/bin/squidling" ]; then
+    rm -f "$HOME/.local/bin/squidling"
+fi
 cd "$ROOT/pkgbuild"
 exec makepkg -fsi "$@"

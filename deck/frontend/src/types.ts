@@ -36,6 +36,8 @@ export interface ServeConfig {
   max_ctx: number;
   spec: boolean;
   no_vision: boolean;
+  start_unloaded: boolean;
+  auto_load: boolean;
   tap_socket: string;
   cuda_visible_devices: string;
   extra_args: string;
@@ -47,6 +49,25 @@ export interface PresetItem {
   badge: string;
   description: string;
   config: ServeConfig;
+}
+
+export interface DepthPredToken {
+  id: number;
+  tok: string;
+  p: number;
+}
+
+export interface DepthPred {
+  depth: number;
+  label: string;
+  entropy: number;
+  top: DepthPredToken[];
+}
+
+export interface RaceCandidate {
+  id: number;
+  tok: string;
+  probs: number[];
 }
 
 export interface TapFrame {
@@ -65,6 +86,15 @@ export interface TapFrame {
   latent_velocity: number;
   latent_dir: [number, number, number];
   spectrum: number[];
+  lens_active?: boolean;
+  fisher_surprisal?: number;
+  converge_depth?: number;
+  depth_preds?: DepthPred[];
+  depth_pos?: [number, number, number][];
+  target_pos?: [number, number, number];
+  race?: RaceCandidate[];
+  sig16?: number[];
+  spectrum_nu?: number[];
   ts: number;
 }
 
@@ -77,6 +107,8 @@ export interface TokenSample {
   latent_dir?: [number, number, number];
   latent_velocity?: number;
   loop_drift?: number;
+  fisher_surprisal?: number;
+  converge_depth?: number;
   spec_accepted?: number;
   spec_width?: number;
 }
@@ -126,6 +158,8 @@ export interface DeckStatus {
     started_at: number | null;
     exit_code: number | null;
     healthy: boolean;
+    loaded: boolean;
+    state: string;
     url: string;
     models: string[];
     config: ServeConfig;
@@ -172,6 +206,17 @@ export interface AffectVisitStat {
   weight: number;
 }
 
+export interface AffectLensAudit {
+  fisher_per_unit_l2: number;
+  fisher_alignment?: number;
+  kl_at_1x: number;
+  kl_matched_scale: number;
+  causal_top32_share: number;
+  dla_kurt: number;
+  dla_up: string[];
+  dla_dn: string[];
+}
+
 export interface AffectProfile {
   slug: string;
   label: string;
@@ -191,6 +236,7 @@ export interface AffectProfile {
   peak_lopo_acc: number;
   top_neurons: AffectNeuron[];
   visit_stats: AffectVisitStat[];
+  lens_audit?: AffectLensAudit;
   verification?: {
     calibrated_scale?: number;
     integrity_ok?: Record<string, boolean>;

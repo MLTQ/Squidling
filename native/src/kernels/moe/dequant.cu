@@ -19,6 +19,8 @@ namespace ingine::kernels::moe {
 namespace {
 
 __constant__ float kE2M1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+__constant__ float4 kVQ2_f4[256];
+__constant__ float kOQ3_f[8] = {-1.0f, -0.618f, -0.353f, -0.114f, 0.114f, 0.353f, 0.618f, 1.0f};
 
 __global__ void dequant_nvfp4(const uint8_t* __restrict__ codes, const __nv_fp8_e4m3* __restrict__ scales,
                               const float* __restrict__ factor, const int32_t* __restrict__ experts,
@@ -66,28 +68,109 @@ __global__ void dequant_mxfp8(const __nv_fp8_e4m3* __restrict__ codes, const uin
     }
 }
 
+__global__ void dequant_vq2(const uint8_t* __restrict__ codes, const __nv_fp8_e4m3* __restrict__ scales,
+                            const float* __restrict__ factor, const int32_t* __restrict__ experts,
+                            __nv_bfloat16* __restrict__ out, int64_t blocks_per_expert, int64_t total) {
+    int64_t b = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (b >= total) return;
+    int64_t slot = b / blocks_per_expert, within = b % blocks_per_expert;
+    int64_t e = experts[slot];
+    int64_t src = e * blocks_per_expert + within;
+    const float sf = float(scales[src]) * factor[e];
+    const uint32_t w4 = *reinterpret_cast<const uint32_t*>(codes + src * 4);
+    __align__(16) __nv_bfloat16 v[16];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 q = kVQ2_f4[(w4 >> (8 * i)) & 0xFFu];
+        v[4 * i + 0] = __float2bfloat16(q.x * sf);
+        v[4 * i + 1] = __float2bfloat16(q.y * sf);
+        v[4 * i + 2] = __float2bfloat16(q.z * sf);
+        v[4 * i + 3] = __float2bfloat16(q.w * sf);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(out + (slot * blocks_per_expert + within) * 16);
+    dst[0] = reinterpret_cast<uint4*>(v)[0];
+    dst[1] = reinterpret_cast<uint4*>(v)[1];
+}
+
+__global__ void dequant_oq3(const uint8_t* __restrict__ codes, const __nv_fp8_e4m3* __restrict__ scales,
+                            const float* __restrict__ factor, const int32_t* __restrict__ experts,
+                            __nv_bfloat16* __restrict__ out, int64_t blocks_per_expert, int64_t total) {
+    int64_t b = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (b >= total) return;
+    int64_t slot = b / blocks_per_expert, within = b % blocks_per_expert;
+    int64_t e = experts[slot];
+    int64_t src = e * blocks_per_expert + within;
+    const float f = factor[e];
+    const float sf0 = float(scales[src * 2 + 0]) * f;
+    const float sf1 = float(scales[src * 2 + 1]) * f;
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(codes + src * 12);
+    const uint32_t lo0 = p[0], lo1 = p[1], hi = p[2];
+    uint4* dst = reinterpret_cast<uint4*>(out + (slot * blocks_per_expert + within) * 32);
+    __align__(16) __nv_bfloat16 v0[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t q = ((lo0 >> (2 * i)) & 3u) | (((hi >> i) & 1u) << 2);
+        v0[i] = __float2bfloat16(kOQ3_f[q] * sf0);
+    }
+    dst[0] = reinterpret_cast<uint4*>(v0)[0];
+    dst[1] = reinterpret_cast<uint4*>(v0)[1];
+    __align__(16) __nv_bfloat16 v1[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t q = ((lo1 >> (2 * i)) & 3u) | (((hi >> (16 + i)) & 1u) << 2);
+        v1[i] = __float2bfloat16(kOQ3_f[q] * sf1);
+    }
+    dst[2] = reinterpret_cast<uint4*>(v1)[0];
+    dst[3] = reinterpret_cast<uint4*>(v1)[1];
+}
+
 }  // namespace
 
-// codes [128, R, C/2] uint8 (NVFP4) or [128, R, C] float8_e4m3fn (MXFP8); experts int32 [n];
-// out bf16 [n, R, C].
+namespace detail {
+void set_dequant_vq2_codebook(const float* h_cb_256x4) {
+    CUDA_CHECK(cudaMemcpyToSymbol(kVQ2_f4, h_cb_256x4, 256 * sizeof(float4)));
+}
+void set_dequant_oq3_codebook(const float* h_cb_8) {
+    CUDA_CHECK(cudaMemcpyToSymbol(kOQ3_f, h_cb_8, 8 * sizeof(float)));
+}
+}  // namespace detail
+
+// codes [128, R, C/2] u8 (NVFP4), [128, R, C] fp8 (MXFP8), [128, R, C/4] u8 (VQ2), or [128, R, C*3/8] u8 (OQ3);
+// experts int32 [n]; out bf16 [n, R, C].
 void dequant_experts(const void* codes, const void* scales, const float* factor, const std::int32_t* experts, int n,
                      int rows, int cols, Format fmt, __nv_bfloat16* out, cudaStream_t stream) {
-    const bool nv = fmt == Format::NVFP4;
-    if (n < 0 || rows <= 0 || cols % (nv ? 16 : 32) != 0 || (nv && !factor))
+    const int blk = (fmt == Format::MXFP8 || fmt == Format::OQ3) ? 32 : 16;
+    const bool needs_factor = fmt != Format::MXFP8;
+    if (n < 0 || rows <= 0 || cols % blk != 0 || (needs_factor && !factor))
         throw std::invalid_argument("moe: dequant_experts: bad arguments");
     if (n == 0) return;
-    int64_t per_expert_blocks = int64_t(rows) * (cols / (nv ? 16 : 32));
+    int64_t per_expert_blocks = int64_t(rows) * (cols / blk);
     int64_t total = n * per_expert_blocks;
     int threads = 256;
     int64_t grid = (total + threads - 1) / threads;
-    if (nv) {
-        dequant_nvfp4<<<grid, threads, 0, stream>>>(
-            static_cast<const uint8_t*>(codes), static_cast<const __nv_fp8_e4m3*>(scales), factor, experts, out,
-            per_expert_blocks, total);
-    } else {
-        dequant_mxfp8<<<grid, threads, 0, stream>>>(
-            static_cast<const __nv_fp8_e4m3*>(codes), static_cast<const uint8_t*>(scales), experts, out,
-            per_expert_blocks, total);
+    switch (fmt) {
+        case Format::NVFP4:
+            dequant_nvfp4<<<grid, threads, 0, stream>>>(
+                static_cast<const uint8_t*>(codes), static_cast<const __nv_fp8_e4m3*>(scales), factor, experts, out,
+                per_expert_blocks, total);
+            break;
+        case Format::MXFP8:
+            dequant_mxfp8<<<grid, threads, 0, stream>>>(
+                static_cast<const __nv_fp8_e4m3*>(codes), static_cast<const uint8_t*>(scales), experts, out,
+                per_expert_blocks, total);
+            break;
+        case Format::VQ2:
+            dequant_vq2<<<grid, threads, 0, stream>>>(
+                static_cast<const uint8_t*>(codes), static_cast<const __nv_fp8_e4m3*>(scales), factor, experts, out,
+                per_expert_blocks, total);
+            break;
+        case Format::OQ3:
+            dequant_oq3<<<grid, threads, 0, stream>>>(
+                static_cast<const uint8_t*>(codes), static_cast<const __nv_fp8_e4m3*>(scales), factor, experts, out,
+                per_expert_blocks, total);
+            break;
+        default:
+            throw std::invalid_argument("moe: dequant_experts: unknown format");
     }
     CUDA_CHECK(cudaGetLastError());
 }
